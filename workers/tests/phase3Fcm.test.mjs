@@ -701,6 +701,65 @@ test('FirestoreRestClient captures safe HTTP 400, 403, and 429 diagnostics witho
     assert.ok(combinedLogs.includes('http=400 googleCode=400 googleStatus=INVALID_ARGUMENT'));
     assert.ok(combinedLogs.includes('http=403 googleCode=403 googleStatus=PERMISSION_DENIED'));
     assert.ok(combinedLogs.includes('http=429 googleCode=429 googleStatus=RESOURCE_EXHAUSTED'));
+
+    // Verify HTTP 400 FAILED_PRECONDITION and HTTP 400 ABORTED classify as firestore-conflict (409)
+    // while preserving HTTP 409/412 conflict behavior and diagnostic details
+    for (const conflictCase of [
+      {
+        httpStatus: 400,
+        googleCode: 400,
+        googleStatus: 'FAILED_PRECONDITION',
+        googleMessage: 'The stored version does not match the required base version.',
+      },
+      {
+        httpStatus: 400,
+        googleCode: 400,
+        googleStatus: 'ABORTED',
+        googleMessage: 'Transaction aborted due to cross-transaction contention.',
+      },
+      {
+        httpStatus: 409,
+        googleCode: 409,
+        googleStatus: 'ABORTED',
+        googleMessage: 'Lock conflict',
+      },
+      {
+        httpStatus: 412,
+        googleCode: 412,
+        googleStatus: 'FAILED_PRECONDITION',
+        googleMessage: 'Precondition failed',
+      },
+    ]) {
+      const client = createFirestoreRestClient({
+        projectId: PROJECT_ID,
+        getAccessToken: async () => secretToken,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: conflictCase.googleCode,
+                status: conflictCase.googleStatus,
+                message: conflictCase.googleMessage,
+              },
+            }),
+            { status: conflictCase.httpStatus, headers: { 'Content-Type': 'application/json' } }
+          ),
+      });
+
+      await assert.rejects(
+        () => client.commit([client.makeSetWrite('activeSessionLocks/uid-alice', { status: 'active' })]),
+        (err) => {
+          assert.ok(err instanceof FirestoreRestError);
+          assert.equal(err.code, 'firestore-conflict');
+          assert.equal(err.status, 409);
+          assert.equal(err.details.operation, 'commit');
+          assert.equal(err.details.httpStatus, conflictCase.httpStatus);
+          assert.equal(err.details.googleStatus, conflictCase.googleStatus);
+          assert.equal(err.details.googleMessage, conflictCase.googleMessage);
+          return true;
+        }
+      );
+    }
   } finally {
     console.error = origConsoleError;
   }

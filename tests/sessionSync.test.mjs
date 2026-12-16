@@ -4,13 +4,17 @@ import {
   buildParticipantIds,
   canStartNewOutgoingSession,
   computeClockOffsetMs,
+  executeWorkerFetch,
   getReceiverVibrationKey,
   getSenderConnectionState,
+  invalidateRequestLifecycle,
   isRemoteSessionStale,
   MAX_SESSION_RECIPIENTS,
   needsServerClockCalibration,
+  runWithInFlightMutex,
   selectRelevantTouchSessions,
   SESSION_SAFETY_TIMEOUT_MS,
+  WORKER_REQUEST_TIMEOUT_MS,
 } from '../src/utils/sessionRules.js';
 import { buildPairId } from '../src/utils/friendRules.js';
 import {
@@ -602,4 +606,243 @@ test('appConfig defaults backend URL to Render service and supports env override
       process.env.EXPO_PUBLIC_JODE_WORKER_URL = prev;
     }
   }
+});
+
+test('runWithInFlightMutex blocks duplicate concurrent start taps and resets cleanly in finally', async () => {
+  const mutexRef = { current: false };
+  let callCount = 0;
+  let releasePending;
+
+  const p1 = runWithInFlightMutex(mutexRef, async () => {
+    callCount += 1;
+    assert.equal(mutexRef.current, true);
+    await new Promise((resolve) => {
+      releasePending = resolve;
+    });
+    return { ok: true, session: { sessionId: 'sess_1' } };
+  });
+
+  // Synchronous lock is already active before first await resolves
+  assert.equal(mutexRef.current, true);
+
+  // Rapid second tap while p1 is still awaiting network must skip without dispatching
+  const p2 = await runWithInFlightMutex(mutexRef, async () => {
+    callCount += 1;
+    return { ok: true };
+  });
+  assert.deepEqual(p2, { ok: false, skipped: true });
+  assert.equal(callCount, 1);
+
+  releasePending();
+  const r1 = await p1;
+  assert.equal(r1.ok, true);
+  assert.equal(mutexRef.current, false);
+
+  // Errors also release the mutex cleanly so a user can retry
+  await assert.rejects(() =>
+    runWithInFlightMutex(mutexRef, async () => {
+      callCount += 1;
+      throw new Error('network error');
+    })
+  );
+  assert.equal(mutexRef.current, false);
+
+  const r3 = await runWithInFlightMutex(mutexRef, async () => {
+    callCount += 1;
+    return { ok: true, session: { sessionId: 'sess_2' } };
+  });
+  assert.equal(r3.ok, true);
+  assert.equal(callCount, 3);
+});
+
+test('executeWorkerFetch enforces bounded AbortController timeout and aborts cleanly', async () => {
+  assert.ok(WORKER_REQUEST_TIMEOUT_MS >= 40000);
+
+  let receivedSignal = null;
+  await assert.rejects(
+    () =>
+      executeWorkerFetch({
+        url: 'https://jode-api.example/v1/sessions',
+        method: 'POST',
+        idToken: 'tok',
+        body: { receiverUids: ['uid-bob'] },
+        timeoutMs: 25,
+        fetchImpl: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            receivedSignal = init.signal;
+            init.signal.addEventListener('abort', () => {
+              const err = new Error('The operation was aborted.');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      }),
+    (err) => err?.isSessionError === true && err?.reason === 'request-timeout'
+  );
+  assert.equal(receivedSignal?.aborted, true);
+
+  // Auth mismatch before dispatch blocks stale request without hitting fetch
+  let fetchCalled = false;
+  await assert.rejects(
+    () =>
+      executeWorkerFetch({
+        url: 'https://jode-api.example/v1/sessions',
+        method: 'POST',
+        idToken: 'tok',
+        verifyBeforeDispatch: () => false,
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response('{}', { status: 200 });
+        },
+      }),
+    (err) => err?.isSessionError === true && err?.reason === 'auth-changed'
+  );
+  assert.equal(fetchCalled, false);
+});
+
+test('Auth lifecycle guard: sign-out/account-switch aborts old request, isolates UI, and protects newer mutex', async () => {
+  const mutexRef = { current: false };
+  const tokenRef = { current: null };
+  const abortRef = { current: null };
+  const generationRef = { current: 1 };
+  let activeUid = 'uid-alice';
+  let sessionConnecting = false;
+  let sessionSyncError = '';
+
+  const runStart = (uidAtTap, fetcher, timeoutMs) =>
+    runWithInFlightMutex(
+      mutexRef,
+      async ({ signal, isCurrent }) => {
+        if (!isCurrent() || !uidAtTap) {
+          return { ok: false, message: 'Sign in required.' };
+        }
+        sessionSyncError = '';
+        sessionConnecting = true;
+        try {
+          const payload = await executeWorkerFetch({
+            url: 'https://jode-api.example/v1/sessions',
+            method: 'POST',
+            idToken: `tok-${uidAtTap}`,
+            body: { receiverUids: ['uid-friend'] },
+            timeoutMs,
+            signal,
+            verifyBeforeDispatch: () => activeUid === uidAtTap,
+            fetchImpl: fetcher,
+          });
+          if (!isCurrent()) {
+            return { ok: false, skipped: true };
+          }
+          return { ok: true, session: payload.session };
+        } catch (err) {
+          if (!isCurrent()) {
+            return { ok: false, skipped: true };
+          }
+          sessionSyncError = err.message;
+          return { ok: false, message: err.message };
+        } finally {
+          if (isCurrent()) {
+            sessionConnecting = false;
+          }
+        }
+      },
+      {
+        generationRef,
+        activeTokenRef: tokenRef,
+        abortControllerRef: abortRef,
+      }
+    );
+
+  // 1. Account A starts a slow request, then signs out before fetch settles
+  let resolveSlowA;
+  let signalA = null;
+  const pA = runStart('uid-alice', (_url, init) => {
+    signalA = init.signal;
+    return new Promise((resolve) => {
+      resolveSlowA = resolve;
+    });
+  });
+
+  assert.equal(mutexRef.current, true);
+  assert.equal(sessionConnecting, true);
+  assert.equal(signalA?.aborted, false);
+
+  // Simulate sign-out -> account B signs in immediately while A's network promise hasn't resolved yet
+  activeUid = null;
+  invalidateRequestLifecycle({
+    generationRef,
+    inFlightRef: mutexRef,
+    activeTokenRef: tokenRef,
+    abortControllerRef: abortRef,
+  });
+  sessionConnecting = false;
+  sessionSyncError = '';
+
+  assert.equal(signalA?.aborted, true);
+  assert.equal(mutexRef.current, false);
+  assert.equal(sessionConnecting, false);
+
+  activeUid = 'uid-bob';
+  let releaseB;
+  const pB = runStart('uid-bob', () => {
+    return new Promise((resolve) => {
+      releaseB = () =>
+        resolve(
+          new Response(
+            JSON.stringify({ ok: true, session: { sessionId: 'sess_bob_1' } }),
+            { status: 201 }
+          )
+        );
+    });
+  });
+
+  assert.equal(mutexRef.current, true);
+  assert.equal(sessionConnecting, true);
+
+  // Now Account A's delayed response finally resolves AFTER Account B started -> MUST NOT unlock B or mutate B's UI!
+  resolveSlowA(
+    new Response(
+      JSON.stringify({ ok: true, session: { sessionId: 'sess_alice_stale' } }),
+      { status: 201 }
+    )
+  );
+  const resA = await pA;
+  assert.deepEqual(resA, { ok: false, skipped: true });
+  assert.equal(mutexRef.current, true);
+  assert.equal(sessionConnecting, true);
+  assert.equal(sessionSyncError, '');
+
+  // Account B finishes cleanly and releases mutex
+  releaseB();
+  const resB = await pB;
+  assert.equal(resB.ok, true);
+  assert.equal(resB.session.sessionId, 'sess_bob_1');
+  assert.equal(mutexRef.current, false);
+  assert.equal(sessionConnecting, false);
+
+  // 2. Timeout failure also releases mutex cleanly so next attempt succeeds
+  const resTimeout = await runStart(
+    'uid-bob',
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }),
+    15
+  );
+  assert.equal(resTimeout.ok, false);
+  assert.match(resTimeout.message, /timed out/i);
+  assert.equal(mutexRef.current, false);
+  assert.equal(sessionConnecting, false);
+
+  // 3. Early return releases mutex cleanly
+  const resEarly = await runWithInFlightMutex(
+    mutexRef,
+    async () => ({ ok: false, message: 'Sign in required.' }),
+    { generationRef, activeTokenRef: tokenRef, abortControllerRef: abortRef }
+  );
+  assert.equal(resEarly.ok, false);
+  assert.equal(mutexRef.current, false);
 });

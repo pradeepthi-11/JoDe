@@ -149,70 +149,8 @@ export async function createRemoteSession({
     String(body.customMessage || '').trim().slice(0, MAX_CUSTOM_MESSAGE_LENGTH) ||
     'You received a touch!';
 
-  // Check / reclaim per-sender active-session lock BEFORE starting a new session
-  const lockPath = `activeSessionLocks/${callerUid}`;
-  const lockDoc = await db.getDocument(lockPath);
-  let lockedExpiredSessionDoc = null;
-
-  if (lockDoc?.exists && lockDoc.data) {
-    const lockedSessionId = String(lockDoc.data.sessionId || '').trim();
-    const lockedSession = isValidSessionId(lockedSessionId)
-      ? await db.getDocument(`touchSessions/${lockedSessionId}`)
-      : null;
-
-    if (lockedSession?.exists && lockedSession.data) {
-      const lockedData = lockedSession.data;
-      const isEnded = lockedData.status === 'ended';
-      const isExpired = isSessionExpired(
-        lockedData,
-        nowMs,
-        SESSION_SAFETY_TIMEOUT_MS
-      );
-      if (!isEnded && !isExpired) {
-        throw new ApiError(
-          'Finish or stop your active touch session before starting another one.',
-          'active-session-conflict',
-          409
-        );
-      }
-      if (!isEnded && isExpired) {
-        lockedExpiredSessionDoc = lockedSession;
-      }
-    }
-    // Otherwise lock points to a deleted, ended, or expired session -> reclaimable atomically
-  }
-
-  // Also ensure caller has no conflicting active incoming/legacy session
-  const participantSessions = await db.runQuery({
-    from: [{ collectionId: 'touchSessions' }],
-    where: {
-      fieldFilter: {
-        field: { fieldPath: 'participantIds' },
-        op: 'ARRAY_CONTAINS',
-        value: { stringValue: callerUid },
-      },
-    },
-    limit: 25,
-  });
-
-  const conflictingSession = participantSessions.find((doc) => {
-    const s = doc.data;
-    return (
-      s &&
-      (s.status === 'waiting' || s.status === 'active') &&
-      !isSessionExpired(s, nowMs, SESSION_SAFETY_TIMEOUT_MS)
-    );
-  });
-
-  if (conflictingSession) {
-    throw new ApiError(
-      'Finish or stop your active touch session before starting another one.',
-      'active-session-conflict',
-      409
-    );
-  }
-
-  // Batch-read sender profile + all friendship docs + all receiver privacy preference docs in 1 round-trip
+  // 1. Run read-only friendship, privacy, sender profile, and participant-session checks
+  // BEFORE reading the sender lock so there are zero extra round-trips between lock read and commit.
   const friendshipPaths = receiverUids.map(
     (receiverUid) => `friendships/${buildPairId(callerUid, receiverUid)}`
   );
@@ -221,10 +159,23 @@ export async function createRemoteSession({
   );
   const senderProfilePath = `users/${callerUid}`;
 
-  const docMap = await db.batchGetDocuments([
-    senderProfilePath,
-    ...friendshipPaths,
-    ...preferencePaths,
+  const [docMap, participantSessions] = await Promise.all([
+    db.batchGetDocuments([
+      senderProfilePath,
+      ...friendshipPaths,
+      ...preferencePaths,
+    ]),
+    db.runQuery({
+      from: [{ collectionId: 'touchSessions' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'participantIds' },
+          op: 'ARRAY_CONTAINS',
+          value: { stringValue: callerUid },
+        },
+      },
+      limit: 25,
+    }),
   ]);
 
   for (let i = 0; i < receiverUids.length; i += 1) {
@@ -249,81 +200,140 @@ export async function createRemoteSession({
     assertRecipientPermitsSender(pDoc, callerUid);
   }
 
+  const conflictingSession = participantSessions.find((doc) => {
+    const s = doc.data;
+    return (
+      s &&
+      (s.status === 'waiting' || s.status === 'active') &&
+      !isSessionExpired(s, nowMs, SESSION_SAFETY_TIMEOUT_MS)
+    );
+  });
+
+  if (conflictingSession) {
+    throw new ApiError(
+      'Finish or stop your active touch session before starting another one.',
+      'active-session-conflict',
+      409
+    );
+  }
+
   const senderDoc = docMap.get(senderProfilePath);
   const resolvedSenderName = senderIdentityVisible
     ? String(senderDoc?.data?.displayName || body.senderDisplayName || '').trim() ||
       'JoDe Friend'
     : 'Private Touch';
 
-  const sessionId = `sess_${callerUid.slice(0, 8)}_${nowMs}_${randomSessionSuffix()}`;
+  const lockPath = `activeSessionLocks/${callerUid}`;
   const participantIds = [callerUid, ...receiverUids];
+  const maxLockAttempts = 3; // 1 initial + up to 2 bounded retries for genuine lock/version conflicts
+  let sessionId = null;
+  let payload = null;
 
-  const payload = {
-    sessionId,
-    senderUid: callerUid,
-    senderDisplayName: resolvedSenderName,
-    senderIdentityVisible,
-    customMessage,
-    receiverUids,
-    participantIds,
-    activeReceiverUids: [],
-    rhythmId,
-    intensityId,
-    mode: 'continuous',
-    status: 'waiting',
-    stoppedByUid: null,
-    stoppedByRole: null,
-  };
+  for (let attempt = 1; attempt <= maxLockAttempts; attempt += 1) {
+    // 2. Read per-sender lock immediately before atomic commit
+    const lockDoc = await db.getDocument(lockPath);
+    let lockedExpiredSessionDoc = null;
 
-  const writes = [
-    db.makeSetWrite(
-      lockPath,
-      {
-        senderUid: callerUid,
-        sessionId,
-        status: 'active',
-        expiresAtMs: nowMs + SESSION_SAFETY_TIMEOUT_MS,
-      },
-      ['createdAt', 'updatedAt'],
-      lockDoc?.exists
-        ? { updateTime: lockDoc.updateTime }
-        : { exists: false }
-    ),
-    db.makeSetWrite(
-      `touchSessions/${sessionId}`,
-      payload,
-      ['createdAt', 'updatedAt'],
-      { exists: false }
-    ),
-  ];
+    if (lockDoc?.exists && lockDoc.data) {
+      const lockedSessionId = String(lockDoc.data.sessionId || '').trim();
+      const lockedSession = isValidSessionId(lockedSessionId)
+        ? await db.getDocument(`touchSessions/${lockedSessionId}`)
+        : null;
 
-  if (lockedExpiredSessionDoc?.exists) {
-    writes.push(
-      db.makeUpdateWrite(
-        lockedExpiredSessionDoc.path,
+      if (lockedSession?.exists && lockedSession.data) {
+        const lockedData = lockedSession.data;
+        const isEnded = lockedData.status === 'ended';
+        const isExpired = isSessionExpired(
+          lockedData,
+          nowMs,
+          SESSION_SAFETY_TIMEOUT_MS
+        );
+        if (!isEnded && !isExpired) {
+          throw new ApiError(
+            'Finish or stop your active touch session before starting another one.',
+            'active-session-conflict',
+            409
+          );
+        }
+        if (!isEnded && isExpired) {
+          lockedExpiredSessionDoc = lockedSession;
+        }
+      }
+      // Otherwise lock points to a deleted, ended, or expired session -> reclaimable atomically
+    }
+
+    sessionId = `sess_${callerUid.slice(0, 8)}_${nowMs}_${randomSessionSuffix()}`;
+    payload = {
+      sessionId,
+      senderUid: callerUid,
+      senderDisplayName: resolvedSenderName,
+      senderIdentityVisible,
+      customMessage,
+      receiverUids,
+      participantIds,
+      activeReceiverUids: [],
+      rhythmId,
+      intensityId,
+      mode: 'continuous',
+      status: 'waiting',
+      stoppedByUid: null,
+      stoppedByRole: null,
+    };
+
+    const writes = [
+      db.makeSetWrite(
+        lockPath,
         {
-          status: 'ended',
-          stoppedByUid: callerUid,
-          stoppedByRole: 'timeout',
+          senderUid: callerUid,
+          sessionId,
+          status: 'active',
+          expiresAtMs: nowMs + SESSION_SAFETY_TIMEOUT_MS,
         },
-        ['status', 'stoppedByUid', 'stoppedByRole'],
-        ['updatedAt'],
-        { updateTime: lockedExpiredSessionDoc.updateTime }
-      )
-    );
-  }
+        ['createdAt', 'updatedAt'],
+        lockDoc?.exists
+          ? { updateTime: lockDoc.updateTime }
+          : { exists: false }
+      ),
+      db.makeSetWrite(
+        `touchSessions/${sessionId}`,
+        payload,
+        ['createdAt', 'updatedAt'],
+        { exists: false }
+      ),
+    ];
 
-  try {
-    await db.commit(writes);
-  } catch (err) {
-    if (err?.code === 'firestore-conflict') {
-      throw new ApiError(
-        'Finish or stop your active touch session before starting another one.',
-        'active-session-conflict',
-        409
+    if (lockedExpiredSessionDoc?.exists) {
+      writes.push(
+        db.makeUpdateWrite(
+          lockedExpiredSessionDoc.path,
+          {
+            status: 'ended',
+            stoppedByUid: callerUid,
+            stoppedByRole: 'timeout',
+          },
+          ['status', 'stoppedByUid', 'stoppedByRole'],
+          ['updatedAt'],
+          { updateTime: lockedExpiredSessionDoc.updateTime }
+        )
       );
     }
-    throw err;
+
+    try {
+      await db.commit(writes);
+      break;
+    } catch (err) {
+      if (err?.code === 'firestore-conflict') {
+        if (attempt < maxLockAttempts) {
+          continue;
+        }
+        throw new ApiError(
+          'Finish or stop your active touch session before starting another one.',
+          'active-session-conflict',
+          409
+        );
+      }
+      throw err;
+    }
   }
 
   const createdSession = {

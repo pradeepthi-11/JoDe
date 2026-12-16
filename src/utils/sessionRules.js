@@ -247,3 +247,198 @@ export function getReceiverVibrationKey(session) {
   }
   return `${session.sessionId || session.id}:${session.rhythmId || 'steady'}:${session.intensityId || 'medium'}`;
 }
+
+export const WORKER_REQUEST_TIMEOUT_MS = 45000;
+
+function makeSessionSyncError(message, reason) {
+  const err = new Error(message);
+  err.isSessionError = true;
+  err.reason = reason;
+  return err;
+}
+
+/**
+ * Cancels any pending start-session fetch and advances the auth/request generation
+ * so an older signed-out or interrupted request cannot mutate state or unlock a newer request.
+ */
+export function invalidateRequestLifecycle({
+  generationRef,
+  inFlightRef,
+  activeTokenRef,
+  abortControllerRef,
+} = {}) {
+  if (generationRef) {
+    generationRef.current = (Number(generationRef.current) || 0) + 1;
+  }
+  if (activeTokenRef) {
+    activeTokenRef.current = null;
+  }
+  if (inFlightRef) {
+    inFlightRef.current = false;
+  }
+  if (abortControllerRef?.current) {
+    try {
+      abortControllerRef.current.abort();
+    } catch {
+      // Ignore abort errors if controller is already aborted
+    }
+    abortControllerRef.current = null;
+  }
+}
+
+/**
+ * Synchronous in-flight mutex helper used with a React ref (`{ current: boolean }`)
+ * so rapid double-taps cannot dispatch concurrent POST /v1/sessions calls
+ * before React commits the connecting loading state, and stale requests after
+ * sign-out or account switch cannot release a newer request's lock.
+ */
+export async function runWithInFlightMutex(
+  inFlightRef,
+  asyncTask,
+  options = {}
+) {
+  if (inFlightRef?.current) {
+    return { ok: false, skipped: true };
+  }
+  const {
+    generationRef = null,
+    activeTokenRef = null,
+    abortControllerRef = null,
+  } = options || {};
+
+  const capturedGeneration = generationRef ? generationRef.current : null;
+  const token = Symbol('inFlightRequest');
+  const controller =
+    typeof AbortController === 'function' ? new AbortController() : null;
+
+  if (inFlightRef) {
+    inFlightRef.current = true;
+  }
+  if (activeTokenRef) {
+    activeTokenRef.current = token;
+  }
+  if (abortControllerRef && controller) {
+    abortControllerRef.current = controller;
+  }
+
+  const isCurrent = () => {
+    if (generationRef && generationRef.current !== capturedGeneration) {
+      return false;
+    }
+    if (activeTokenRef && activeTokenRef.current !== token) {
+      return false;
+    }
+    return true;
+  };
+
+  try {
+    return await asyncTask({
+      signal: controller?.signal,
+      isCurrent,
+      capturedGeneration,
+    });
+  } finally {
+    if (isCurrent()) {
+      if (activeTokenRef) {
+        activeTokenRef.current = null;
+      }
+      if (inFlightRef) {
+        inFlightRef.current = false;
+      }
+      if (abortControllerRef && abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+    }
+  }
+}
+
+/**
+ * Executes a Worker HTTP JSON request with a bounded AbortController timeout
+ * (sized for Render Free cold starts) and external cancellation propagation.
+ */
+export async function executeWorkerFetch({
+  fetchImpl = globalThis.fetch,
+  url,
+  method = 'GET',
+  idToken,
+  body,
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+  signal: externalSignal,
+  verifyBeforeDispatch,
+}) {
+  if (externalSignal?.aborted) {
+    throw makeSessionSyncError('Session request was cancelled.', 'request-aborted');
+  }
+  if (typeof verifyBeforeDispatch === 'function' && !verifyBeforeDispatch()) {
+    throw makeSessionSyncError(
+      'Please sign in before syncing touch sessions.',
+      'auth-changed'
+    );
+  }
+
+  const controller =
+    typeof AbortController === 'function' ? new AbortController() : null;
+  let timedOut = false;
+  let externalAborted = Boolean(externalSignal?.aborted);
+  let onExternalAbort = null;
+
+  const timerId = controller
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+
+  if (externalSignal && controller) {
+    onExternalAbort = () => {
+      externalAborted = true;
+      controller.abort();
+    };
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const res = await fetchImpl(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+
+    if (externalAborted || externalSignal?.aborted) {
+      throw makeSessionSyncError('Session request was cancelled.', 'request-aborted');
+    }
+
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok || !payload?.ok) {
+      const code = payload?.error?.code || `http-${res.status}`;
+      const msg = payload?.error?.message || 'Unable to sync touch session.';
+      throw makeSessionSyncError(msg, code);
+    }
+    return payload;
+  } catch (error) {
+    if (error?.isSessionError) {
+      throw error;
+    }
+    if (externalAborted || externalSignal?.aborted) {
+      throw makeSessionSyncError('Session request was cancelled.', 'request-aborted');
+    }
+    if (timedOut || error?.name === 'AbortError') {
+      throw makeSessionSyncError(
+        'Request timed out while waiting for the server. Please try again.',
+        'request-timeout'
+      );
+    }
+    throw error;
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}

@@ -16,10 +16,12 @@ import { updateUserDisplayName } from './joDeIdService';
 import {
   buildParticipantIds,
   computeClockOffsetMs,
+  executeWorkerFetch,
   MAX_SESSION_RECIPIENTS,
   SESSION_SAFETY_TIMEOUT_MS,
   VALID_INTENSITY_IDS,
   VALID_RHYTHM_IDS,
+  WORKER_REQUEST_TIMEOUT_MS,
 } from '../utils/sessionRules';
 import {
   startContinuousVibration,
@@ -35,36 +37,49 @@ function createSessionError(message, reason) {
   return err;
 }
 
-async function callWorkerSessionApi(workerBaseUrl, method, path, body) {
+async function callWorkerSessionApi(
+  workerBaseUrl,
+  method,
+  path,
+  body,
+  options = {}
+) {
+  const {
+    expectedUid = null,
+    signal = undefined,
+    timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+  } = options || {};
+  if (signal?.aborted) {
+    throw createSessionError('Session request was cancelled.', 'request-aborted');
+  }
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  if (!currentUser || (expectedUid && currentUser.uid !== expectedUid)) {
     throw createSessionError(
       'Please sign in before syncing touch sessions.',
       'unauthenticated'
     );
   }
   const idToken = await currentUser.getIdToken();
-  const res = await fetch(`${workerBaseUrl}${path}`, {
+  return executeWorkerFetch({
+    url: `${workerBaseUrl}${path}`,
     method,
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
+    idToken,
+    body,
+    timeoutMs,
+    signal,
+    verifyBeforeDispatch: () => {
+      const liveUid = auth.currentUser?.uid || null;
+      return Boolean(liveUid) && (!expectedUid || liveUid === expectedUid);
     },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok || !payload?.ok) {
-    const code = payload?.error?.code || `http-${res.status}`;
-    const msg = payload?.error?.message || 'Unable to sync touch session.';
-    throw createSessionError(msg, code);
-  }
-  return payload;
 }
 
 export function mapSessionError(error) {
   if (error?.isSessionError) {
     return error.message;
+  }
+  if (error?.name === 'AbortError') {
+    return 'Request timed out while waiting for the server. Please try again.';
   }
   const code = error?.code || '';
   switch (code) {
@@ -140,9 +155,14 @@ export async function createRemoteWaveSession({
   receiverUids = [],
   rhythmId = 'steady',
   intensityId = 'medium',
+  signal = undefined,
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
 }) {
+  if (signal?.aborted) {
+    throw createSessionError('Session request was cancelled.', 'request-aborted');
+  }
   const activeUid = senderUid || auth.currentUser?.uid || null;
-  if (!activeUid) {
+  if (!activeUid || !auth.currentUser || auth.currentUser.uid !== activeUid) {
     throw createSessionError(
       'Please sign in before sending a touch.',
       'unauthenticated'
@@ -177,16 +197,26 @@ export async function createRemoteWaveSession({
 
   const workerUrl = getWorkerBaseUrl();
   if (workerUrl && auth.currentUser?.uid === activeUid) {
-    const res = await callWorkerSessionApi(workerUrl, 'POST', '/v1/sessions', {
-      receiverUids: normalizedReceivers,
-      rhythmId: safeRhythmId,
-      intensityId: safeIntensityId,
-      senderIdentityVisible: visible,
-      senderDisplayName: visible
-        ? String(senderDisplayName || '').trim() || 'JoDe Friend'
-        : undefined,
-      customMessage: safeMessage,
-    });
+    const res = await callWorkerSessionApi(
+      workerUrl,
+      'POST',
+      '/v1/sessions',
+      {
+        receiverUids: normalizedReceivers,
+        rhythmId: safeRhythmId,
+        intensityId: safeIntensityId,
+        senderIdentityVisible: visible,
+        senderDisplayName: visible
+          ? String(senderDisplayName || '').trim() || 'JoDe Friend'
+          : undefined,
+        customMessage: safeMessage,
+      },
+      {
+        expectedUid: activeUid,
+        signal,
+        timeoutMs,
+      }
+    );
     return res.session;
   }
 

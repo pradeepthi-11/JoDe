@@ -373,12 +373,27 @@ export function createFirestoreRestClient({
       );
     }
     if (!res.ok) {
-      throw await buildFirestoreRestError(
-        res,
-        'commit',
+      const details = await extractFirestoreErrorDetails(res, 'commit');
+      console.error(
+        `[FirestoreREST] op=${details.operation} http=${details.httpStatus} googleCode=${details.googleCode} googleStatus=${details.googleStatus || 'UNKNOWN'} message="${details.googleMessage || 'none'}"`
+      );
+      if (
+        res.status === 400 &&
+        (details.googleStatus === 'FAILED_PRECONDITION' ||
+          details.googleStatus === 'ABORTED')
+      ) {
+        throw new FirestoreRestError(
+          'Document changed concurrently; please retry.',
+          'firestore-conflict',
+          409,
+          details
+        );
+      }
+      throw new FirestoreRestError(
         'Failed to commit Firestore write.',
         'firestore-commit-failed',
-        res.status === 403 ? 403 : 502
+        res.status === 403 ? 403 : 502,
+        details
       );
     }
     return res.json();

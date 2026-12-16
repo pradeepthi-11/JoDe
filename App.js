@@ -58,9 +58,11 @@ import {
 import {
   canStartNewOutgoingSession,
   getReceiverVibrationKey,
+  invalidateRequestLifecycle,
   isRemoteSessionStale,
   MAX_SESSION_RECIPIENTS,
   needsServerClockCalibration,
+  runWithInFlightMutex,
   selectRelevantTouchSessions,
 } from './src/utils/sessionRules';
 import { BottomTabBar } from './src/components/BottomTabBar';
@@ -124,6 +126,11 @@ export default function App() {
   const refreshFriendsInFlightRef = useRef(false);
   const refreshRequestsInFlightRef = useRef(false);
   const refreshSessionsInFlightRef = useRef(false);
+  const startSessionInFlightRef = useRef(false);
+  const startSessionTokenRef = useRef(null);
+  const startSessionAbortRef = useRef(null);
+  const authGenerationRef = useRef(0);
+  const currentAuthUidRef = useRef(null);
   const clockCalibrationInFlightRef = useRef(false);
   const lastClockCalibrationAttemptRef = useRef(0);
   const activeReceiverVibKeyRef = useRef(null);
@@ -160,6 +167,18 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = subscribeToAuthState((firebaseUser) => {
+      const nextUid = firebaseUser?.uid || null;
+      if (currentAuthUidRef.current !== nextUid) {
+        currentAuthUidRef.current = nextUid;
+        invalidateRequestLifecycle({
+          generationRef: authGenerationRef,
+          inFlightRef: startSessionInFlightRef,
+          activeTokenRef: startSessionTokenRef,
+          abortControllerRef: startSessionAbortRef,
+        });
+        setSessionConnecting(false);
+        setSessionSyncError('');
+      }
       if (!firebaseUser) {
         stopContinuousVibration();
         stopRemoteNativeVibration('').catch(() => {});
@@ -528,9 +547,15 @@ export default function App() {
     effectiveClockOffsetMs,
   ]);
 
-  // Cleanup any receiver vibration on root unmount
+  // Cleanup any receiver vibration and pending session requests on root unmount
   useEffect(() => {
     return () => {
+      invalidateRequestLifecycle({
+        generationRef: authGenerationRef,
+        inFlightRef: startSessionInFlightRef,
+        activeTokenRef: startSessionTokenRef,
+        abortControllerRef: startSessionAbortRef,
+      });
       if (activeReceiverVibKeyRef.current !== null) {
         stopContinuousVibration();
         activeReceiverVibKeyRef.current = null;
@@ -657,45 +682,67 @@ export default function App() {
       intensityId = 'medium',
       senderIdentityVisible = true,
     }) => {
-      if (!user?.uid) return { ok: false, message: 'Sign in required.' };
+      return runWithInFlightMutex(
+        startSessionInFlightRef,
+        async ({ signal, isCurrent }) => {
+          if (!isCurrent() || !user?.uid) {
+            return { ok: false, message: 'Sign in required.' };
+          }
 
-      const conflictCheck = canStartNewOutgoingSession({
-        outgoingSession: outgoingSessionRef.current,
-        incomingSession: incomingSessionRef.current,
-        clockOffsetMs: effectiveClockOffsetMs,
-      });
-      if (!conflictCheck.allowed) {
-        return { ok: false, message: conflictCheck.reason };
-      }
+          const conflictCheck = canStartNewOutgoingSession({
+            outgoingSession: outgoingSessionRef.current,
+            incomingSession: incomingSessionRef.current,
+            clockOffsetMs: effectiveClockOffsetMs,
+          });
+          if (!conflictCheck.allowed) {
+            return { ok: false, message: conflictCheck.reason };
+          }
 
-      if (selectedFriendUids.length === 0) {
-        return {
-          ok: false,
-          message: 'Select at least 1 accepted friend before pressing IRRITATE.',
-        };
-      }
+          if (selectedFriendUids.length === 0) {
+            return {
+              ok: false,
+              message:
+                'Select at least 1 accepted friend before pressing IRRITATE.',
+            };
+          }
 
-      setSessionSyncError('');
-      setSessionConnecting(true);
-      try {
-        const created = await createRemoteWaveSession({
-          senderUid: user.uid,
-          senderDisplayName:
-            userProfile?.displayName || user?.displayName || 'JoDe Friend',
-          senderIdentityVisible,
-          customMessage: notificationPrefs.customMessage,
-          receiverUids: selectedFriendUids,
-          rhythmId,
-          intensityId,
-        });
-        return { ok: true, session: created };
-      } catch (error) {
-        const msg = mapSessionError(error);
-        setSessionSyncError(msg);
-        return { ok: false, message: msg };
-      } finally {
-        setSessionConnecting(false);
-      }
+          setSessionSyncError('');
+          setSessionConnecting(true);
+          try {
+            const created = await createRemoteWaveSession({
+              senderUid: user.uid,
+              senderDisplayName:
+                userProfile?.displayName || user?.displayName || 'JoDe Friend',
+              senderIdentityVisible,
+              customMessage: notificationPrefs.customMessage,
+              receiverUids: selectedFriendUids,
+              rhythmId,
+              intensityId,
+              signal,
+            });
+            if (!isCurrent()) {
+              return { ok: false, skipped: true };
+            }
+            return { ok: true, session: created };
+          } catch (error) {
+            if (!isCurrent()) {
+              return { ok: false, skipped: true };
+            }
+            const msg = mapSessionError(error);
+            setSessionSyncError(msg);
+            return { ok: false, message: msg };
+          } finally {
+            if (isCurrent()) {
+              setSessionConnecting(false);
+            }
+          }
+        },
+        {
+          generationRef: authGenerationRef,
+          activeTokenRef: startSessionTokenRef,
+          abortControllerRef: startSessionAbortRef,
+        }
+      );
     },
     [
       user?.uid,

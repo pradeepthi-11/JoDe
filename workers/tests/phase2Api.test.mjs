@@ -6,7 +6,9 @@ import { clearGoogleAccessTokenCache } from '../src/auth/googleOAuth.js';
 import {
   decodeFirestoreValue,
   encodeFirestoreFields,
+  FirestoreRestError,
 } from '../src/services/firestoreRest.js';
+import { createRemoteSession } from '../src/services/sessionApiService.js';
 import {
   buildPairId,
   SESSION_SAFETY_TIMEOUT_MS,
@@ -196,13 +198,40 @@ function createMockFirebaseNetwork(keyPair, getNowMs) {
         const existing = dbDocs.get(docPath);
         const cond = w.currentDocument;
         if (cond?.exists === false && existing) {
-          return new Response('Already exists', { status: 409 });
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'Document already exists.',
+                status: 'FAILED_PRECONDITION',
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
         }
         if (cond?.exists === true && !existing) {
-          return new Response('Missing doc', { status: 409 });
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'Requested entity was not found.',
+                status: 'FAILED_PRECONDITION',
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
         }
         if (cond?.updateTime && (!existing || existing.updateTime !== cond.updateTime)) {
-          return new Response('Precondition mismatch', { status: 409 });
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'The stored version does not match the required base version.',
+                status: 'FAILED_PRECONDITION',
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
         }
       }
 
@@ -1060,4 +1089,320 @@ test('Phase 2 Task 2: Atomic per-sender active-session lock prevents concurrent 
     h.mockNet.dbDocs.get('activeSessionLocks/uid-alice')?.data?.sessionId,
     recoveredEnded.json.session.sessionId
   );
+});
+
+test('Phase 3 Lock Retry: Stale lock retries safely (max 2), competing active lock returns 409, STOP/create race stays atomic, and non-conflicts never retry', async () => {
+  const h = await setupHarness();
+  h.mockNet.seedDoc('users/uid-alice', { uid: 'uid-alice', displayName: 'Alice' });
+  h.mockNet.seedDoc('users/uid-bob', { uid: 'uid-bob', displayName: 'Bob' });
+  h.mockNet.addFriendship('uid-alice', 'uid-bob');
+  const aliceTok = await h.tok('uid-alice');
+  const bobTok = await h.tok('uid-bob');
+
+  // 1. Stale expired lock cleared concurrently between lock read & commit -> retries once and succeeds (201)
+  h.mockNet.seedDoc('activeSessionLocks/uid-alice', {
+    senderUid: 'uid-alice',
+    sessionId: 'sess_expired_race',
+    status: 'active',
+  });
+  h.mockNet.seedDoc('touchSessions/sess_expired_race', {
+    sessionId: 'sess_expired_race',
+    senderUid: 'uid-alice',
+    receiverUids: ['uid-bob'],
+    participantIds: ['uid-alice', 'uid-bob'],
+    status: 'waiting',
+    createdAt: new Date(BASE_NOW_MS - SESSION_SAFETY_TIMEOUT_MS - 5000).toISOString(),
+    updatedAt: new Date(BASE_NOW_MS - SESSION_SAFETY_TIMEOUT_MS - 5000).toISOString(),
+  });
+
+  let injectedStaleConflict = false;
+  let commitAttempts1 = 0;
+  const mockDb1 = {
+    getDocument: async (docPath) => {
+      const doc = h.mockNet.dbDocs.get(docPath);
+      return doc
+        ? { exists: true, id: docPath.split('/').pop(), path: docPath, data: doc.data, updateTime: doc.updateTime }
+        : { exists: false, id: docPath.split('/').pop(), path: docPath, data: null };
+    },
+    batchGetDocuments: async (paths) => {
+      const out = new Map();
+      for (const p of paths) {
+        const doc = h.mockNet.dbDocs.get(p);
+        out.set(p, doc ? { exists: true, id: p.split('/').pop(), path: p, data: doc.data, updateTime: doc.updateTime } : { exists: false, id: p.split('/').pop(), path: p, data: null });
+      }
+      return out;
+    },
+    runQuery: async () => [],
+    makeSetWrite: (docPath, fieldsObj, _st, currentDocument) => ({ type: 'set', docPath, fieldsObj, currentDocument }),
+    makeUpdateWrite: (docPath, fieldsObj, _mask, _st, currentDocument) => ({ type: 'update', docPath, fieldsObj, currentDocument }),
+    commit: async (writes) => {
+      commitAttempts1 += 1;
+      if (!injectedStaleConflict) {
+        injectedStaleConflict = true;
+        // Simulate STOP cleanup deleting activeSessionLocks/uid-alice just before commit
+        h.mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+        throw new FirestoreRestError('Document changed concurrently; please retry.', 'firestore-conflict', 409, {
+          httpStatus: 400,
+          googleStatus: 'FAILED_PRECONDITION',
+        });
+      }
+      for (const w of writes) {
+        if (w.type === 'set') {
+          h.mockNet.seedDoc(w.docPath, { ...w.fieldsObj, createdAt: new Date(BASE_NOW_MS).toISOString(), updatedAt: new Date(BASE_NOW_MS).toISOString() });
+        }
+      }
+      return { writeResults: [] };
+    },
+  };
+
+  const retriedSuccess = await createRemoteSession({
+    db: mockDb1,
+    callerUid: 'uid-alice',
+    body: { receiverUids: ['uid-bob'], rhythmId: 'steady' },
+    nowMs: BASE_NOW_MS,
+  });
+  assert.equal(retriedSuccess.ok, true);
+  assert.equal(commitAttempts1, 2);
+
+  // 2. Competing active session wins lock -> retry re-reads lock and immediately returns 409 active-session-conflict
+  let commitAttempts2 = 0;
+  h.mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+  const mockDb2 = {
+    ...mockDb1,
+    commit: async () => {
+      commitAttempts2 += 1;
+      // Another competing active session won the lock before our commit
+      h.mockNet.seedDoc('activeSessionLocks/uid-alice', {
+        senderUid: 'uid-alice',
+        sessionId: 'sess_competing_win',
+        status: 'active',
+      });
+      h.mockNet.seedDoc('touchSessions/sess_competing_win', {
+        sessionId: 'sess_competing_win',
+        senderUid: 'uid-alice',
+        receiverUids: ['uid-carol'],
+        participantIds: ['uid-alice', 'uid-carol'],
+        status: 'active',
+        createdAt: new Date(BASE_NOW_MS).toISOString(),
+        updatedAt: new Date(BASE_NOW_MS).toISOString(),
+      });
+      throw new FirestoreRestError('Document changed concurrently; please retry.', 'firestore-conflict', 409);
+    },
+  };
+  await assert.rejects(
+    () =>
+      createRemoteSession({
+        db: mockDb2,
+        callerUid: 'uid-alice',
+        body: { receiverUids: ['uid-bob'], rhythmId: 'pulse' },
+        nowMs: BASE_NOW_MS + 500,
+      }),
+    (err) => err.status === 409 && err.code === 'active-session-conflict'
+  );
+  assert.equal(commitAttempts2, 1);
+
+  // 3. Persistent conflicts stop cleanly after max 2 retries (3 total attempts) & non-conflict errors NEVER retry
+  h.mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+  let persistentConflictCalls = 0;
+  await assert.rejects(
+    () =>
+      createRemoteSession({
+        db: {
+          ...mockDb1,
+          commit: async () => {
+            persistentConflictCalls += 1;
+            throw new FirestoreRestError('Conflict', 'firestore-conflict', 409);
+          },
+        },
+        callerUid: 'uid-alice',
+        body: { receiverUids: ['uid-bob'], rhythmId: 'steady' },
+        nowMs: BASE_NOW_MS + 1000,
+      }),
+    (err) => err.status === 409 && err.code === 'active-session-conflict'
+  );
+  assert.equal(persistentConflictCalls, 3);
+
+  let nonConflictCalls = 0;
+  await assert.rejects(
+    () =>
+      createRemoteSession({
+        db: {
+          ...mockDb1,
+          commit: async () => {
+            nonConflictCalls += 1;
+            throw new FirestoreRestError('Failed to commit Firestore write.', 'firestore-commit-failed', 403);
+          },
+        },
+        callerUid: 'uid-alice',
+        body: { receiverUids: ['uid-bob'], rhythmId: 'steady' },
+        nowMs: BASE_NOW_MS + 1500,
+      }),
+    (err) => err.status === 403 && err.code === 'firestore-commit-failed'
+  );
+  assert.equal(nonConflictCalls, 1);
+
+  // 4. STOP / create concurrency end-to-end through API handler
+  h.mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+  h.mockNet.dbDocs.delete(`touchSessions/${retriedSuccess.session.sessionId}`);
+  h.mockNet.dbDocs.delete('touchSessions/sess_competing_win');
+  const initialCreate = await h.callApi('POST', '/v1/sessions', aliceTok, {
+    receiverUids: ['uid-bob'],
+    rhythmId: 'steady',
+  });
+  assert.equal(initialCreate.status, 201);
+  const oldId = initialCreate.json.session.sessionId;
+  h.advanceMs(SESSION_SAFETY_TIMEOUT_MS + 1000);
+
+  const [stopRaceRes, createRaceRes] = await Promise.all([
+    h.callApi('POST', `/v1/sessions/${oldId}/stop`, bobTok, { stoppedByRole: 'receiver' }),
+    h.callApi('POST', '/v1/sessions', aliceTok, { receiverUids: ['uid-bob'], rhythmId: 'rapid' }),
+  ]);
+  assert.equal(stopRaceRes.status, 200, JSON.stringify(stopRaceRes.json));
+  assert.equal(createRaceRes.status, 201, JSON.stringify(createRaceRes.json));
+  assert.equal(
+    h.mockNet.dbDocs.get('activeSessionLocks/uid-alice')?.data?.sessionId,
+    createRaceRes.json.session.sessionId
+  );
+});
+
+test('Phase 3 E2E 400 FAILED_PRECONDITION: createWorkerHandler -> createFirestoreRestClient -> createRemoteSession retries stale lock to 201 and caps persistent 400s at 409', async () => {
+  clearJwksCache();
+  clearGoogleAccessTokenCache();
+  let nowMs = BASE_NOW_MS;
+  const keyPair = await generateTestRsaKeyPair();
+  const mockNet = createMockFirebaseNetwork(keyPair, () => nowMs);
+  mockNet.seedDoc('users/uid-alice', { uid: 'uid-alice', displayName: 'Alice' });
+  mockNet.seedDoc('users/uid-bob', { uid: 'uid-bob', displayName: 'Bob' });
+  mockNet.addFriendship('uid-alice', 'uid-bob');
+
+  // Seed an expired session referenced by activeSessionLocks/uid-alice
+  mockNet.seedDoc('activeSessionLocks/uid-alice', {
+    senderUid: 'uid-alice',
+    sessionId: 'sess_expired_e2e',
+    status: 'active',
+  });
+  mockNet.seedDoc('touchSessions/sess_expired_e2e', {
+    sessionId: 'sess_expired_e2e',
+    senderUid: 'uid-alice',
+    receiverUids: ['uid-bob'],
+    participantIds: ['uid-alice', 'uid-bob'],
+    status: 'waiting',
+    createdAt: new Date(BASE_NOW_MS - SESSION_SAFETY_TIMEOUT_MS - 5000).toISOString(),
+    updatedAt: new Date(BASE_NOW_MS - SESSION_SAFETY_TIMEOUT_MS - 5000).toISOString(),
+  });
+
+  let commitCalls = 0;
+  let lockReads = 0;
+  let forcePersistent400 = false;
+  let injectStaleRaceOnFirstCommit = true;
+  const seenErrorCodes = [];
+
+  const e2eFetch = async (url, init = {}) => {
+    if (url.endsWith('/documents/activeSessionLocks/uid-alice') && (init.method || 'GET').toUpperCase() === 'GET') {
+      lockReads += 1;
+    }
+    if (url.endsWith(':commit') && (init.method || 'GET').toUpperCase() === 'POST') {
+      commitCalls += 1;
+      if (injectStaleRaceOnFirstCommit && commitCalls === 1) {
+        injectStaleRaceOnFirstCommit = false;
+        // Concurrent STOP deleted stale lock right after lock read -> real Firestore returns HTTP 400 FAILED_PRECONDITION
+        mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+        const conflictRes = new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'The stored version does not match the required base version.',
+              status: 'FAILED_PRECONDITION',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+        seenErrorCodes.push(conflictRes.status);
+        return conflictRes;
+      }
+      if (forcePersistent400) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'The stored version does not match the required base version.',
+              status: 'FAILED_PRECONDITION',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return mockNet.fetchImpl(url, init);
+  };
+
+  const worker = createWorkerHandler({
+    fetchImpl: e2eFetch,
+    nowMs: () => nowMs,
+  });
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    ENVIRONMENT: 'test',
+    FIREBASE_SERVICE_ACCOUNT_JSON: keyPair.serviceAccountJson,
+  };
+  const aliceTok = await signUserJwt('uid-alice', keyPair);
+
+  // 1. Stale-lock first commit gets HTTP 400 FAILED_PRECONDITION -> re-reads lock -> retries -> returns 201 with 1 session & 1 lock
+  const origConsoleError = console.error;
+  console.error = () => {};
+  try {
+    const res1 = await worker.fetch(
+      new Request('https://jode-api.example/v1/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${aliceTok}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ receiverUids: ['uid-bob'], rhythmId: 'steady' }),
+      }),
+      env
+    );
+    const json1 = await res1.json();
+    assert.equal(res1.status, 201);
+    assert.equal(seenErrorCodes[0], 400);
+    assert.equal(commitCalls, 2);
+    assert.equal(lockReads, 2);
+
+    const createdSessions = [...mockNet.dbDocs.keys()].filter(
+      (k) => k.startsWith('touchSessions/') && k !== 'touchSessions/sess_expired_e2e'
+    );
+    assert.equal(createdSessions.length, 1);
+    assert.equal(
+      mockNet.dbDocs.get('activeSessionLocks/uid-alice')?.data?.sessionId,
+      json1.session.sessionId
+    );
+    assert.equal(createdSessions[0], `touchSessions/${json1.session.sessionId}`);
+
+    // 2. Persistent HTTP 400 FAILED_PRECONDITION stops at 3 attempts (initial + 2 retries) and returns HTTP 409 active-session-conflict
+    mockNet.dbDocs.delete('activeSessionLocks/uid-alice');
+    mockNet.dbDocs.delete(`touchSessions/${json1.session.sessionId}`);
+    commitCalls = 0;
+    lockReads = 0;
+    forcePersistent400 = true;
+
+    const res2 = await worker.fetch(
+      new Request('https://jode-api.example/v1/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${aliceTok}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ receiverUids: ['uid-bob'], rhythmId: 'pulse' }),
+      }),
+      env
+    );
+    const json2 = await res2.json();
+    assert.equal(res2.status, 409);
+    assert.equal(json2.error?.code, 'active-session-conflict');
+    assert.equal(commitCalls, 3);
+    assert.equal(lockReads, 3);
+    assert.equal(mockNet.dbDocs.has('activeSessionLocks/uid-alice'), false);
+  } finally {
+    console.error = origConsoleError;
+  }
 });
