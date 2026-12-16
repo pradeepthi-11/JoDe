@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "252969496769",
+    "project_id": "jode-1806",
+    "storage_bucket": "jode-1806.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:252969496769:android:3933161b0067d0e20a6440",
+        "android_client_info": {
+          "package_name": "com.jode.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "252969496769-97643qq5avl8h33ijpkm4h5g0l8ek9hf.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.jode.app",
+            "certificate_hash": "5e8f16062ea3cd2c4a0d547876baa6f38cabf625"
+          }
+        },
+        {
+          "client_id": "252969496769-9psrv4g6nds81cm0trt7n972m67npa8f.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD_gHyU7OEoAtfa8c114Dc4HX2RGRRQp68"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "252969496769-9psrv4g6nds81cm0trt7n972m67npa8f.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

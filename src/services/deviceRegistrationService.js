@@ -182,13 +182,63 @@ export async function unregisterDeviceOnSignOut({
 }
 
 export async function stopRemoteNativeVibration(sessionId = '') {
+  const cleanId = String(sessionId || '').trim();
+  if (!cleanId) {
+    // Explicit blank IDs are refused here so re-renders never blindly kill an active native session;
+    // explicit sign-out uses clearAuthSessionConfig() inside unregisterDeviceOnSignOut().
+    return false;
+  }
   const nativeMod = getNativePushModule();
   if (!nativeMod?.stopRemoteNativeVibration) return false;
   try {
-    await nativeMod.stopRemoteNativeVibration(sessionId || '');
+    await nativeMod.stopRemoteNativeVibration(cleanId);
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function startRemoteNativeVibration(sessionId = '') {
+  const cleanId = String(sessionId || '').trim();
+  if (!cleanId) {
+    return { started: false, reason: 'empty_session_id' };
+  }
+  const nativeMod = getNativePushModule();
+  if (!nativeMod?.startRemoteNativeVibration) {
+    return { started: false, reason: 'native_module_unavailable' };
+  }
+  try {
+    const res = await nativeMod.startRemoteNativeVibration(cleanId);
+    return {
+      started: Boolean(res?.started),
+      reason: String(res?.reason || ''),
+    };
+  } catch (error) {
+    return {
+      started: false,
+      reason: error?.message || 'native_start_error',
+    };
+  }
+}
+
+export async function getActiveNativeSession() {
+  const nativeMod = getNativePushModule();
+  if (!nativeMod?.getActiveNativeSession) return null;
+  try {
+    return await nativeMod.getActiveNativeSession();
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeVibrationDiagnostics() {
+  const nativeMod = getNativePushModule();
+  if (!nativeMod?.getVibrationDiagnostics) return [];
+  try {
+    const lines = await nativeMod.getVibrationDiagnostics();
+    return Array.isArray(lines) ? lines : [];
+  } catch {
+    return [];
   }
 }
 

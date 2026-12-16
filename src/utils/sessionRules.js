@@ -442,3 +442,71 @@ export async function executeWorkerFetch({
     }
   }
 }
+
+/**
+ * Decides whether a specific ended/stale native vibration session should be stopped
+ * from the JS lifecycle effect. Never returns an empty "" global stop ID, and never
+ * tears down a native session while Firestore hasn't synced yet or clock calibration
+ * is still pending.
+ */
+export function decideNativeStopSessionId({
+  incomingSession,
+  prevIncomingSessionId = null,
+  sessionsLoaded = false,
+  needsClockCalibration = false,
+}) {
+  if (incomingSession?.sessionId) {
+    return null;
+  }
+  if (!sessionsLoaded || needsClockCalibration || !prevIncomingSessionId) {
+    return null;
+  }
+  return prevIncomingSessionId;
+}
+
+/**
+ * Determines whether the receiver has actually confirmed local vibration startup
+ * before notifying the server (/activate) and sender ("vibrating right now").
+ */
+export function canAcknowledgeIncomingVibration({
+  incomingSession,
+  nativeOwnsRemoteVibration = false,
+  confirmedNativeSessionId = '',
+  jsVibratingKey = null,
+  vibrationEnabled = true,
+}) {
+  const sid = incomingSession?.sessionId || null;
+  if (!sid || vibrationEnabled === false) {
+    return false;
+  }
+  if (nativeOwnsRemoteVibration) {
+    return confirmedNativeSessionId === sid;
+  }
+  return typeof jsVibratingKey === 'string' && jsVibratingKey.startsWith(`${sid}:`);
+}
+
+/**
+ * Determines whether the foreground app should invoke native foreground-service
+ * startup/sync for an active/waiting incoming session (e.g., when open or launched
+ * from a fallback notification).
+ */
+export function shouldTriggerNativeForegroundStart({
+  incomingSession,
+  nativeOwnsRemoteVibration = false,
+  appState = 'active',
+  lastTriggeredKey = null,
+}) {
+  if (
+    !nativeOwnsRemoteVibration ||
+    appState !== 'active' ||
+    !incomingSession?.sessionId ||
+    (incomingSession.status !== 'waiting' && incomingSession.status !== 'active')
+  ) {
+    return { shouldStart: false, targetKey: null };
+  }
+  const targetKey = getReceiverVibrationKey(incomingSession);
+  if (!targetKey || lastTriggeredKey === targetKey) {
+    return { shouldStart: false, targetKey };
+  }
+  return { shouldStart: true, targetKey };
+}

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildParticipantIds,
+  canAcknowledgeIncomingVibration,
   canStartNewOutgoingSession,
   computeClockOffsetMs,
+  decideNativeStopSessionId,
   executeWorkerFetch,
   getReceiverVibrationKey,
   getSenderConnectionState,
@@ -14,6 +16,7 @@ import {
   runWithInFlightMutex,
   selectRelevantTouchSessions,
   SESSION_SAFETY_TIMEOUT_MS,
+  shouldTriggerNativeForegroundStart,
   WORKER_REQUEST_TIMEOUT_MS,
 } from '../src/utils/sessionRules.js';
 import { buildPairId } from '../src/utils/friendRules.js';
@@ -845,4 +848,125 @@ test('Auth lifecycle guard: sign-out/account-switch aborts old request, isolates
   );
   assert.equal(resEarly.ok, false);
   assert.equal(mutexRef.current, false);
+});
+
+test('Phase 1 lifecycle: launch never sends empty native stop, foreground triggers native start, and ack waits for confirmation', () => {
+  // 1. Initial launch / unloaded sessions / pending clock calibration MUST NOT stop active native vibration
+  assert.equal(
+    decideNativeStopSessionId({
+      incomingSession: null,
+      prevIncomingSessionId: null,
+      sessionsLoaded: false,
+      needsClockCalibration: false,
+    }),
+    null
+  );
+  assert.equal(
+    decideNativeStopSessionId({
+      incomingSession: null,
+      prevIncomingSessionId: 'sess_1',
+      sessionsLoaded: false,
+      needsClockCalibration: false,
+    }),
+    null
+  );
+  assert.equal(
+    decideNativeStopSessionId({
+      incomingSession: null,
+      prevIncomingSessionId: 'sess_1',
+      sessionsLoaded: true,
+      needsClockCalibration: true,
+    }),
+    null
+  );
+  // Once loaded & calibrated and the prior incoming session ended/disappeared, stops ONLY that exact sessionId
+  assert.equal(
+    decideNativeStopSessionId({
+      incomingSession: null,
+      prevIncomingSessionId: 'sess_1',
+      sessionsLoaded: true,
+      needsClockCalibration: false,
+    }),
+    'sess_1'
+  );
+
+  // 2. Open app / fallback-notification launch triggers native FGS start once per rhythm/intensity key
+  const incoming = {
+    sessionId: 'sess_fg_1',
+    status: 'waiting',
+    rhythmId: 'steady',
+    intensityId: 'medium',
+  };
+  const fg1 = shouldTriggerNativeForegroundStart({
+    incomingSession: incoming,
+    nativeOwnsRemoteVibration: true,
+    appState: 'active',
+    lastTriggeredKey: null,
+  });
+  assert.equal(fg1.shouldStart, true);
+  assert.equal(fg1.targetKey, 'sess_fg_1:steady:medium');
+
+  const dup = shouldTriggerNativeForegroundStart({
+    incomingSession: incoming,
+    nativeOwnsRemoteVibration: true,
+    appState: 'active',
+    lastTriggeredKey: fg1.targetKey,
+  });
+  assert.equal(dup.shouldStart, false);
+
+  const rhythmChange = shouldTriggerNativeForegroundStart({
+    incomingSession: { ...incoming, rhythmId: 'rapid' },
+    nativeOwnsRemoteVibration: true,
+    appState: 'active',
+    lastTriggeredKey: fg1.targetKey,
+  });
+  assert.equal(rhythmChange.shouldStart, true);
+  assert.equal(rhythmChange.targetKey, 'sess_fg_1:rapid:medium');
+
+  // 3. Receiver ack is blocked until vibration is genuinely confirmed (and never when muted)
+  assert.equal(
+    canAcknowledgeIncomingVibration({
+      incomingSession: incoming,
+      nativeOwnsRemoteVibration: true,
+      confirmedNativeSessionId: '',
+      vibrationEnabled: true,
+    }),
+    false
+  );
+  assert.equal(
+    canAcknowledgeIncomingVibration({
+      incomingSession: incoming,
+      nativeOwnsRemoteVibration: true,
+      confirmedNativeSessionId: 'sess_fg_1',
+      vibrationEnabled: false,
+    }),
+    false
+  );
+  assert.equal(
+    canAcknowledgeIncomingVibration({
+      incomingSession: incoming,
+      nativeOwnsRemoteVibration: true,
+      confirmedNativeSessionId: 'sess_fg_1',
+      vibrationEnabled: true,
+    }),
+    true
+  );
+  assert.equal(
+    canAcknowledgeIncomingVibration({
+      incomingSession: incoming,
+      nativeOwnsRemoteVibration: false,
+      jsVibratingKey: null,
+      vibrationEnabled: true,
+    }),
+    false
+  );
+  assert.equal(
+    canAcknowledgeIncomingVibration({
+      incomingSession: incoming,
+      nativeOwnsRemoteVibration: false,
+      jsVibratingKey: 'sess_fg_1:steady:medium',
+      vibrationEnabled: true,
+    }),
+    true
+  );
 });

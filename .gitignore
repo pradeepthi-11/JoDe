@@ -36,6 +36,20 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
-# generated native folders
+# generated native iOS folder
 /ios
-/android
+
+# generated Android build outputs and machine-specific files
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/app/.cxx/
+android/.idea/
+android/**/*.iml
+android/**/*.hprof
+android/captures/
+*.apk
+*.aab
+*.keystore

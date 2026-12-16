@@ -43,9 +43,11 @@ import {
   stopContinuousVibration,
 } from './src/services/vibrationService';
 import {
+  getActiveNativeSession,
   hasNativePushModule,
   registerCurrentDeviceForPush,
   requestNotificationPermission,
+  startRemoteNativeVibration,
   stopRemoteNativeVibration,
   subscribeToNativePushEvents,
   syncNativeNotificationPreferences,
@@ -56,7 +58,9 @@ import {
   partitionFriendRequests,
 } from './src/utils/friendRules';
 import {
+  canAcknowledgeIncomingVibration,
   canStartNewOutgoingSession,
+  decideNativeStopSessionId,
   getReceiverVibrationKey,
   invalidateRequestLifecycle,
   isRemoteSessionStale,
@@ -64,6 +68,7 @@ import {
   needsServerClockCalibration,
   runWithInFlightMutex,
   selectRelevantTouchSessions,
+  shouldTriggerNativeForegroundStart,
 } from './src/utils/sessionRules';
 import { BottomTabBar } from './src/components/BottomTabBar';
 import { IncomingWaveBanner } from './src/components/IncomingWaveBanner';
@@ -118,6 +123,8 @@ export default function App() {
   const [listenerGeneration, setListenerGeneration] = useState(0);
 
   const [touchSessions, setTouchSessions] = useState([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [confirmedNativeSessionId, setConfirmedNativeSessionId] = useState('');
   const [sessionSyncError, setSessionSyncError] = useState('');
   const [sessionConnecting, setSessionConnecting] = useState(false);
   const [appState, setAppState] = useState(AppState.currentState || 'active');
@@ -134,6 +141,8 @@ export default function App() {
   const clockCalibrationInFlightRef = useRef(false);
   const lastClockCalibrationAttemptRef = useRef(0);
   const activeReceiverVibKeyRef = useRef(null);
+  const prevIncomingSessionIdRef = useRef(null);
+  const nativeStartTriggeredKeyRef = useRef(null);
   const ackSentSessionRef = useRef('');
   const incomingSessionRef = useRef(null);
   const outgoingSessionRef = useRef(null);
@@ -167,8 +176,9 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = subscribeToAuthState((firebaseUser) => {
+      const prevUid = currentAuthUidRef.current;
       const nextUid = firebaseUser?.uid || null;
-      if (currentAuthUidRef.current !== nextUid) {
+      if (prevUid !== nextUid) {
         currentAuthUidRef.current = nextUid;
         invalidateRequestLifecycle({
           generationRef: authGenerationRef,
@@ -178,10 +188,16 @@ export default function App() {
         });
         setSessionConnecting(false);
         setSessionSyncError('');
+        setSessionsLoaded(false);
+        setConfirmedNativeSessionId('');
+        prevIncomingSessionIdRef.current = null;
+        nativeStartTriggeredKeyRef.current = null;
       }
       if (!firebaseUser) {
-        stopContinuousVibration();
-        stopRemoteNativeVibration('').catch(() => {});
+        if (prevUid) {
+          stopContinuousVibration();
+          unregisterDeviceOnSignOut({ firebaseUser: null }).catch(() => {});
+        }
         signupInFlightRef.current = false;
         pendingSignupRef.current = { fullName: '', desiredJoDeId: '' };
         setSignupInFlight(false);
@@ -321,12 +337,16 @@ export default function App() {
   useEffect(() => {
     if (!user?.uid || !userProfile?.joDeId || signupInFlight) {
       setTouchSessions([]);
+      setSessionsLoaded(false);
+      setConfirmedNativeSessionId('');
       setSessionSyncError('');
       setSessionConnecting(false);
       if (activeReceiverVibKeyRef.current !== null) {
         stopContinuousVibration();
         activeReceiverVibKeyRef.current = null;
       }
+      prevIncomingSessionIdRef.current = null;
+      nativeStartTriggeredKeyRef.current = null;
       ackSentSessionRef.current = '';
       return undefined;
     }
@@ -335,10 +355,12 @@ export default function App() {
       user.uid,
       (items) => {
         setTouchSessions(items);
+        setSessionsLoaded(true);
         setSessionSyncError('');
         setLastSessionsUpdatedAt(Date.now());
       },
       (error) => {
+        setSessionsLoaded(true);
         setSessionSyncError(mapSessionError(error));
       }
     );
@@ -454,16 +476,37 @@ export default function App() {
         }
       },
       onNativeSessionChanged: (evt) => {
-        if (!cancelled && evt?.sessionId) {
-          fetchTouchSessionsSnapshot(user.uid)
-            .then((items) => {
-              if (!cancelled) {
-                setTouchSessions(items);
-                setLastSessionsUpdatedAt(Date.now());
-              }
-            })
-            .catch(() => {});
+        if (cancelled || !evt?.sessionId) return;
+        if (evt.status === 'active' && evt.vibratingConfirmed === true) {
+          setConfirmedNativeSessionId(evt.sessionId);
+        } else if (
+          evt.status === 'ended' ||
+          evt.status === 'verify_denied' ||
+          evt.status === 'verify_failed' ||
+          evt.status === 'active_muted' ||
+          evt.status === 'no_vibrator'
+        ) {
+          setConfirmedNativeSessionId((prev) =>
+            prev === evt.sessionId ? '' : prev
+          );
+          if (evt.status === 'ended' || evt.status === 'verify_failed') {
+            nativeStartTriggeredKeyRef.current = null;
+          }
+          if (evt.status === 'verify_failed') {
+            setSessionSyncError(
+              'Unable to verify incoming touch with server. Check your connection.'
+            );
+          }
         }
+        fetchTouchSessionsSnapshot(user.uid)
+          .then((items) => {
+            if (!cancelled) {
+              setTouchSessions(items);
+              setSessionsLoaded(true);
+              setLastSessionsUpdatedAt(Date.now());
+            }
+          })
+          .catch(() => {});
       },
     });
 
@@ -485,6 +528,13 @@ export default function App() {
     const isForeground = appState === 'active';
     const nativeOwnsRemoteVibration =
       hasNativePushModule() && isWorkerPushConfigured();
+    const pendingCalibration = needsServerClockCalibration(
+      touchSessions,
+      user?.uid,
+      Date.now(),
+      serverClockOffsetMs
+    );
+
     const shouldVibrateInJs =
       !nativeOwnsRemoteVibration &&
       Boolean(incomingSession) &&
@@ -522,13 +572,66 @@ export default function App() {
 
     if (!incomingSession) {
       ackSentSessionRef.current = '';
-      if (nativeOwnsRemoteVibration) {
-        stopRemoteNativeVibration('').catch(() => {});
+      nativeStartTriggeredKeyRef.current = null;
+      const stopSid = decideNativeStopSessionId({
+        incomingSession,
+        prevIncomingSessionId: prevIncomingSessionIdRef.current,
+        sessionsLoaded,
+        touchSessions,
+        needsClockCalibration: pendingCalibration,
+      });
+      if (stopSid) {
+        prevIncomingSessionIdRef.current = null;
+        setConfirmedNativeSessionId('');
+        if (nativeOwnsRemoteVibration) {
+          stopRemoteNativeVibration(stopSid).catch(() => {});
+        }
       }
       return;
     }
 
+    prevIncomingSessionIdRef.current = incomingSession.sessionId;
+
+    if (nativeOwnsRemoteVibration) {
+      // Check if native service already confirmed vibration while locked/backgrounded
+      if (confirmedNativeSessionId !== incomingSession.sessionId) {
+        getActiveNativeSession().then((activeNative) => {
+          if (
+            activeNative?.sessionId === incomingSession.sessionId &&
+            activeNative?.vibratingConfirmed === true
+          ) {
+            setConfirmedNativeSessionId(incomingSession.sessionId);
+          }
+        });
+      }
+
+      // Trigger native verification & vibration when open or opened from fallback notification
+      const fgStart = shouldTriggerNativeForegroundStart({
+        incomingSession,
+        nativeOwnsRemoteVibration,
+        appState,
+        lastTriggeredKey: nativeStartTriggeredKeyRef.current,
+      });
+      if (fgStart.shouldStart && fgStart.targetKey) {
+        nativeStartTriggeredKeyRef.current = fgStart.targetKey;
+        startRemoteNativeVibration(incomingSession.sessionId).then((res) => {
+          if (!res?.started && nativeStartTriggeredKeyRef.current === fgStart.targetKey) {
+            nativeStartTriggeredKeyRef.current = null;
+          }
+        });
+      }
+    }
+
+    const ackAllowed = canAcknowledgeIncomingVibration({
+      incomingSession,
+      nativeOwnsRemoteVibration,
+      confirmedNativeSessionId,
+      jsVibratingKey: activeReceiverVibKeyRef.current,
+      vibrationEnabled: notificationPrefs.vibrationEnabled !== false,
+    });
+
     if (
+      ackAllowed &&
       incomingSession.sessionId &&
       ackSentSessionRef.current !== incomingSession.sessionId &&
       user?.uid
@@ -541,10 +644,14 @@ export default function App() {
     }
   }, [
     incomingSession,
+    sessionsLoaded,
+    touchSessions,
+    confirmedNativeSessionId,
     appState,
     notificationPrefs.vibrationEnabled,
     user?.uid,
     effectiveClockOffsetMs,
+    serverClockOffsetMs,
   ]);
 
   // Cleanup any receiver vibration and pending session requests on root unmount
@@ -802,7 +909,11 @@ export default function App() {
       stopContinuousVibration();
       activeReceiverVibKeyRef.current = null;
       const current = incomingSessionRef.current;
-      stopRemoteNativeVibration(current?.sessionId || '').catch(() => {});
+      nativeStartTriggeredKeyRef.current = null;
+      setConfirmedNativeSessionId('');
+      if (current?.sessionId) {
+        stopRemoteNativeVibration(current.sessionId).catch(() => {});
+      }
       if (!current?.sessionId || !user?.uid) return { ok: true };
       try {
         await stopRemoteWaveSession({
