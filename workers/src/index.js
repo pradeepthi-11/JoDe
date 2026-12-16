@@ -99,7 +99,7 @@ export function createWorkerHandler({
         const currentNowMs = typeof nowMs === 'function' ? nowMs() : nowMs;
 
         // Public liveness check (zero secrets, zero private user/device data)
-        if (method === 'GET' && path === '/health') {
+        if (method === 'GET' && (path === '/health' || path === '/')) {
           return jsonResponse(200, {
             ok: true,
             service: 'jode-worker',

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorkerHandler } from '../src/index.js';
+import { startNodeServer } from '../src/server.js';
 import { clearJwksCache } from '../src/auth/firebaseIdToken.js';
 import { clearGoogleAccessTokenCache } from '../src/auth/googleOAuth.js';
 import {
@@ -555,4 +556,42 @@ test('Phase 3 FCM: Cleans up UNREGISTERED/invalid FCM tokens and rejects expired
   });
   assert.equal(expDispatch.fcmDispatched, false);
   assert.equal(expDispatch.reason, 'session-expired');
+});
+
+test('Render Node HTTP server adapter serves GET /, GET /health, and rejects unauthenticated POST', async () => {
+  const server = await startNodeServer({
+    port: 0,
+    host: '127.0.0.1',
+    env: {
+      FIREBASE_PROJECT_ID: PROJECT_ID,
+      ENVIRONMENT: 'production',
+    },
+    workerHandler: createWorkerHandler(),
+  });
+
+  try {
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const rootRes = await fetch(`${baseUrl}/`);
+    assert.equal(rootRes.status, 200);
+    const rootJson = await rootRes.json();
+    assert.equal(rootJson.ok, true);
+    assert.equal(rootJson.firebaseProjectId, PROJECT_ID);
+
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.environment, 'production');
+
+    const postRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiverUids: ['uid-bob'] }),
+    });
+    assert.equal(postRes.status, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

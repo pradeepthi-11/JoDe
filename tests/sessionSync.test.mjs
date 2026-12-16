@@ -13,6 +13,11 @@ import {
   SESSION_SAFETY_TIMEOUT_MS,
 } from '../src/utils/sessionRules.js';
 import { buildPairId } from '../src/utils/friendRules.js';
+import {
+  DEFAULT_BACKEND_URL,
+  getWorkerBaseUrl,
+  isWorkerPushConfigured,
+} from '../src/constants/appConfig.js';
 
 /**
  * Simulates Firestore touchSessions + friendships rules and separate Phone A (sender)
@@ -578,4 +583,23 @@ test('Clock skew calibration rescues valid new incoming sessions when receiver c
     }).allowed,
     true
   );
+});
+
+test('appConfig defaults backend URL to Render service and supports env override', () => {
+  const prev = process.env.EXPO_PUBLIC_JODE_WORKER_URL;
+  try {
+    delete process.env.EXPO_PUBLIC_JODE_WORKER_URL;
+    assert.equal(DEFAULT_BACKEND_URL, 'https://jode-d9sq.onrender.com');
+    assert.equal(getWorkerBaseUrl(), 'https://jode-d9sq.onrender.com');
+    assert.equal(isWorkerPushConfigured(), true);
+
+    process.env.EXPO_PUBLIC_JODE_WORKER_URL = 'https://custom.example.com///';
+    assert.equal(getWorkerBaseUrl(), 'https://custom.example.com');
+  } finally {
+    if (prev === undefined) {
+      delete process.env.EXPO_PUBLIC_JODE_WORKER_URL;
+    } else {
+      process.env.EXPO_PUBLIC_JODE_WORKER_URL = prev;
+    }
+  }
 });

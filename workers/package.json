@@ -3,8 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Zero-cost Cloudflare Worker backend for JoDe (Firebase Auth verification + private FCM HTTP v1 / privacy gateway)",
+  "description": "Zero-cost backend for JoDe (Firebase Auth verification + private FCM HTTP v1 / privacy gateway)",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
+    "start": "node src/server.js",
     "dev": "wrangler dev",
     "test": "node --test tests/authFoundation.test.mjs tests/phase2Api.test.mjs tests/phase3Fcm.test.mjs",
     "test:emulator": "firebase --config firebase.emulator.json --project jode-1806 emulators:exec --only firestore \"node --test tests/emulatorRules.test.mjs\"",
