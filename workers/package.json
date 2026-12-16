@@ -1,0 +1,18 @@
+{
+  "name": "jode-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-cost Cloudflare Worker backend for JoDe (Firebase Auth verification + private FCM HTTP v1 / privacy gateway)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test tests/authFoundation.test.mjs tests/phase2Api.test.mjs tests/phase3Fcm.test.mjs",
+    "test:emulator": "firebase --config firebase.emulator.json --project jode-1806 emulators:exec --only firestore \"node --test tests/emulatorRules.test.mjs\"",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase-tools": "^15.40.0",
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,581 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildParticipantIds,
+  canStartNewOutgoingSession,
+  computeClockOffsetMs,
+  getReceiverVibrationKey,
+  getSenderConnectionState,
+  isRemoteSessionStale,
+  MAX_SESSION_RECIPIENTS,
+  needsServerClockCalibration,
+  selectRelevantTouchSessions,
+  SESSION_SAFETY_TIMEOUT_MS,
+} from '../src/utils/sessionRules.js';
+import { buildPairId } from '../src/utils/friendRules.js';
+
+/**
+ * Simulates Firestore touchSessions + friendships rules and separate Phone A (sender)
+ * vs Phone B / Phone C (receiver) local vibration engines.
+ */
+function createRemoteTouchSimulator() {
+  const friendships = new Set();
+  const touchSessions = new Map();
+  let serverNow = 1_700_000_000_000;
+
+  const deviceEngines = new Map();
+  function ensureDevice(uid) {
+    if (!deviceEngines.has(uid)) {
+      deviceEngines.set(uid, {
+        startCalls: [],
+        stopCalls: 0,
+        activeKey: null,
+        isVibrating: false,
+      });
+    }
+    return deviceEngines.get(uid);
+  }
+
+  function addFriendship(uidA, uidB) {
+    friendships.add(buildPairId(uidA, uidB));
+  }
+
+  function tick(ms = 1000) {
+    serverNow += ms;
+    return serverNow;
+  }
+
+  function createSession({
+    authUid,
+    receiverUids,
+    rhythmId = 'steady',
+    intensityId = 'medium',
+    senderIdentityVisible = true,
+    senderDisplayName = 'Alice',
+    customMessage = 'Thinking of you',
+  }) {
+    if (!authUid) throw new Error('unauthenticated');
+    const { receiverUids: normalizedReceivers, participantIds } =
+      buildParticipantIds(authUid, receiverUids);
+
+    if (
+      normalizedReceivers.length === 0 ||
+      normalizedReceivers.length > MAX_SESSION_RECIPIENTS
+    ) {
+      throw new Error('Must select between 1 and 8 accepted friends.');
+    }
+
+    // Mirrors allReceiversAreFriends in firestore.rules
+    for (const rUid of normalizedReceivers) {
+      if (!friendships.has(buildPairId(authUid, rUid))) {
+        throw new Error('Permission denied: receiver is not an accepted friend.');
+      }
+    }
+
+    const sessionId = `sess_${authUid}_${serverNow}`;
+    const docData = {
+      sessionId,
+      senderUid: authUid,
+      senderDisplayName: senderIdentityVisible ? senderDisplayName : 'Private Touch',
+      senderIdentityVisible,
+      customMessage,
+      receiverUids: normalizedReceivers,
+      participantIds,
+      activeReceiverUids: [],
+      rhythmId,
+      intensityId,
+      mode: 'continuous',
+      status: 'waiting',
+      stoppedByUid: null,
+      stoppedByRole: null,
+      createdAt: serverNow,
+      updatedAt: serverNow,
+    };
+
+    touchSessions.set(sessionId, docData);
+    return docData;
+  }
+
+  function updateRhythm({ authUid, sessionId, rhythmId, intensityId }) {
+    const s = touchSessions.get(sessionId);
+    if (!s) throw new Error('Session not found.');
+    if (s.senderUid !== authUid) throw new Error('Permission denied: only sender.');
+    if (s.status === 'ended') throw new Error('Session already ended.');
+
+    const updated = {
+      ...s,
+      rhythmId: rhythmId || s.rhythmId,
+      intensityId: intensityId || s.intensityId,
+      updatedAt: serverNow,
+    };
+    touchSessions.set(sessionId, updated);
+    return updated;
+  }
+
+  function acknowledge({ authUid, sessionId, spoofedActiveReceiverUids }) {
+    const s = touchSessions.get(sessionId);
+    if (!s || s.status === 'ended') return s;
+    if (!s.receiverUids.includes(authUid)) {
+      throw new Error('Permission denied: not a receiver.');
+    }
+    const prevActive = Array.isArray(s.activeReceiverUids)
+      ? s.activeReceiverUids
+      : [];
+    const nextActive =
+      spoofedActiveReceiverUids !== undefined
+        ? spoofedActiveReceiverUids
+        : prevActive.includes(authUid)
+          ? prevActive
+          : [...prevActive, authUid];
+
+    // Mirrors strict firestore.rules receiver activation check
+    const alreadyActive = prevActive.includes(authUid);
+    const matchesRule = alreadyActive
+      ? JSON.stringify(nextActive) === JSON.stringify(prevActive)
+      : JSON.stringify(nextActive) === JSON.stringify([...prevActive, authUid]);
+    if (!matchesRule) {
+      throw new Error('Permission denied: receiver can only add their own UID to activeReceiverUids.');
+    }
+
+    const updated = {
+      ...s,
+      status: 'active',
+      activeReceiverUids: nextActive,
+      updatedAt: serverNow,
+    };
+    touchSessions.set(sessionId, updated);
+    return updated;
+  }
+
+  function stopSession({ authUid, sessionId, stoppedByRole }) {
+    const s = touchSessions.get(sessionId);
+    if (!s || s.status === 'ended') return s;
+    if (!s.participantIds.includes(authUid)) {
+      throw new Error('Permission denied: not a participant.');
+    }
+    const updated = {
+      ...s,
+      status: 'ended',
+      stoppedByUid: authUid,
+      stoppedByRole,
+      updatedAt: serverNow,
+    };
+    touchSessions.set(sessionId, updated);
+    return updated;
+  }
+
+  /**
+   * Mirrors App.js root listener behavior for a device (`uid`).
+   * Strictly only triggers local vibration when `incomingSession` exists (NEVER on sender).
+   */
+  function syncDevice(uid) {
+    const engine = ensureDevice(uid);
+    const list = Array.from(touchSessions.values()).filter((s) =>
+      s.participantIds.includes(uid)
+    );
+    const selected = selectRelevantTouchSessions(list, uid, serverNow);
+
+    if (!selected.incomingSession) {
+      if (engine.activeKey !== null) {
+        engine.stopCalls += 1;
+        engine.activeKey = null;
+        engine.isVibrating = false;
+      }
+      return { ...selected, engine };
+    }
+
+    const nextKey = getReceiverVibrationKey(selected.incomingSession);
+    if (nextKey && engine.activeKey !== nextKey) {
+      engine.startCalls.push(nextKey);
+      engine.activeKey = nextKey;
+      engine.isVibrating = true;
+    }
+    acknowledge({ authUid: uid, sessionId: selected.incomingSession.sessionId });
+
+    // Re-evaluate outgoing status if querying sender after ack
+    const updatedList = Array.from(touchSessions.values()).filter((s) =>
+      s.participantIds.includes(uid)
+    );
+    return {
+      ...selectRelevantTouchSessions(updatedList, uid, serverNow),
+      engine,
+    };
+  }
+
+  return {
+    now: () => serverNow,
+    tick,
+    addFriendship,
+    createSession,
+    updateRhythm,
+    acknowledge,
+    stopSession,
+    syncDevice,
+    ensureDevice,
+  };
+}
+
+test('Phone A (Sender) presses IRRITATE -> Phone A never vibrates, Phone B vibrates and syncs rhythm/stop', () => {
+  const sim = createRemoteTouchSimulator();
+  sim.addFriendship('phoneA', 'phoneB');
+
+  // 1) Zero recipients blocked
+  assert.throws(
+    () => sim.createSession({ authUid: 'phoneA', receiverUids: [] }),
+    /between 1 and 8/i
+  );
+
+  // 2) Phone A presses IRRITATE -> remote session created ('waiting'), Phone A does NOT vibrate
+  const created = sim.createSession({
+    authUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    rhythmId: 'steady',
+    intensityId: 'medium',
+  });
+  const senderBefore = sim.syncDevice('phoneA');
+  assert.equal(senderBefore.engine.startCalls.length, 0);
+  assert.equal(senderBefore.engine.isVibrating, false);
+  assert.equal(
+    getSenderConnectionState(senderBefore.outgoingSession, false).label,
+    'Waiting for Receiver'
+  );
+
+  // 3) Phone B listener receives session -> Phone B vibrates locally and acknowledges
+  const receiverSync1 = sim.syncDevice('phoneB');
+  assert.equal(receiverSync1.engine.isVibrating, true);
+  assert.deepEqual(receiverSync1.engine.startCalls, [`${created.sessionId}:steady:medium`]);
+
+  // Phone A now sees Connected • Active while still NEVER vibrating locally
+  const senderAfterAck = sim.syncDevice('phoneA');
+  assert.equal(
+    getSenderConnectionState(senderAfterAck.outgoingSession, false).label,
+    'Connected • Active'
+  );
+  assert.equal(senderAfterAck.engine.startCalls.length, 0);
+
+  // Duplicate snapshot delivery on Phone B does NOT restart or duplicate vibration
+  const receiverDup = sim.syncDevice('phoneB');
+  assert.equal(receiverDup.engine.startCalls.length, 1);
+
+  // 4) Phone A changes rhythm to 'rapid' -> Only Phone B switches rhythm; Phone A stays silent
+  sim.tick();
+  sim.updateRhythm({
+    authUid: 'phoneA',
+    sessionId: created.sessionId,
+    rhythmId: 'rapid',
+  });
+  const senderAfterRhythm = sim.syncDevice('phoneA');
+  assert.equal(senderAfterRhythm.engine.startCalls.length, 0);
+
+  const receiverAfterRhythm = sim.syncDevice('phoneB');
+  assert.deepEqual(receiverAfterRhythm.engine.startCalls, [
+    `${created.sessionId}:steady:medium`,
+    `${created.sessionId}:rapid:medium`,
+  ]);
+  assert.equal(receiverAfterRhythm.engine.isVibrating, true);
+
+  // 5) Phone A presses STOP -> Phone B stops vibrating immediately
+  sim.tick();
+  sim.stopSession({
+    authUid: 'phoneA',
+    sessionId: created.sessionId,
+    stoppedByRole: 'sender',
+  });
+  const receiverAfterStop = sim.syncDevice('phoneB');
+  assert.equal(receiverAfterStop.incomingSession, null);
+  assert.equal(receiverAfterStop.engine.isVibrating, false);
+  assert.equal(receiverAfterStop.engine.stopCalls, 1);
+
+  const senderEnded = sim.syncDevice('phoneA');
+  assert.equal(senderEnded.outgoingSession, null);
+  assert.equal(
+    getSenderConnectionState(senderEnded.lastEndedOutgoing, false).detail,
+    'Session stopped by sender'
+  );
+});
+
+test('Phone B (Receiver) can stop/decline session and Phone A receives updated status immediately', () => {
+  const sim = createRemoteTouchSimulator();
+  sim.addFriendship('phoneA', 'phoneB');
+
+  const session = sim.createSession({
+    authUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    rhythmId: 'double-beat',
+    senderIdentityVisible: false,
+  });
+
+  // Hidden identity masks sender name
+  assert.equal(session.senderDisplayName, 'Private Touch');
+
+  sim.syncDevice('phoneB');
+  assert.equal(sim.ensureDevice('phoneB').isVibrating, true);
+
+  // Phone B stops/declines
+  sim.tick();
+  sim.stopSession({
+    authUid: 'phoneB',
+    sessionId: session.sessionId,
+    stoppedByRole: 'receiver',
+  });
+
+  const receiverEnd = sim.syncDevice('phoneB');
+  assert.equal(receiverEnd.engine.isVibrating, false);
+  assert.equal(receiverEnd.engine.stopCalls, 1);
+
+  const senderEnd = sim.syncDevice('phoneA');
+  assert.equal(senderEnd.outgoingSession, null);
+  assert.equal(
+    getSenderConnectionState(senderEnd.lastEndedOutgoing, false).detail,
+    'Stopped or declined by receiver'
+  );
+});
+
+test('Group touch vibrates multiple accepted friends, blocks non-friends, and ignores stale sessions', () => {
+  const sim = createRemoteTouchSimulator();
+  sim.addFriendship('phoneA', 'phoneB');
+  sim.addFriendship('phoneA', 'phoneC');
+
+  // Non-friend rejected by security rules check
+  assert.throws(
+    () =>
+      sim.createSession({
+        authUid: 'phoneA',
+        receiverUids: ['phoneB', 'strangerUid'],
+      }),
+    /not an accepted friend/i
+  );
+
+  // Group touch with Phone B and Phone C
+  const groupSession = sim.createSession({
+    authUid: 'phoneA',
+    receiverUids: ['phoneB', 'phoneC'],
+    rhythmId: 'pulse',
+    intensityId: 'heavy',
+  });
+
+  // Phone B cannot spoof Phone C into activeReceiverUids
+  assert.throws(
+    () =>
+      sim.acknowledge({
+        authUid: 'phoneB',
+        sessionId: groupSession.sessionId,
+        spoofedActiveReceiverUids: ['phoneB', 'phoneC'],
+      }),
+    /only add their own UID/i
+  );
+
+  // Phone B cannot mark only Phone C active either
+  assert.throws(
+    () =>
+      sim.acknowledge({
+        authUid: 'phoneB',
+        sessionId: groupSession.sessionId,
+        spoofedActiveReceiverUids: ['phoneC'],
+      }),
+    /only add their own UID/i
+  );
+
+  sim.syncDevice('phoneB');
+  sim.syncDevice('phoneC');
+  assert.equal(sim.ensureDevice('phoneA').isVibrating, false);
+  assert.equal(sim.ensureDevice('phoneB').isVibrating, true);
+  assert.equal(sim.ensureDevice('phoneC').isVibrating, true);
+
+  // Fast-forward past SESSION_SAFETY_TIMEOUT_MS -> stale session ignored on sync
+  sim.tick(SESSION_SAFETY_TIMEOUT_MS + 1000);
+  assert.equal(isRemoteSessionStale(groupSession, sim.now()), true);
+
+  const staleReceiverB = sim.syncDevice('phoneB');
+  assert.equal(staleReceiverB.incomingSession, null);
+  assert.equal(staleReceiverB.engine.isVibrating, false);
+});
+
+test('Two-way reversal (A -> B then B -> A), conflict guard, and pending serverTimestamp sorting', () => {
+  const sim = createRemoteTouchSimulator();
+  sim.addFriendship('phoneA', 'phoneB');
+
+  // 1) User A -> User B
+  const s1 = sim.createSession({
+    authUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    rhythmId: 'steady',
+  });
+  const s1Sender = sim.syncDevice('phoneA');
+  const s1Receiver = sim.syncDevice('phoneB');
+  assert.equal(s1Sender.engine.startCalls.length, 0);
+  assert.equal(s1Receiver.engine.isVibrating, true);
+
+  // Conflict guard blocks Phone A from starting a second simultaneous outgoing session
+  // and blocks Phone B from starting a conflicting reverse session while vibrating
+  assert.equal(
+    canStartNewOutgoingSession({
+      outgoingSession: s1Sender.outgoingSession,
+      incomingSession: null,
+      nowMs: sim.now(),
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canStartNewOutgoingSession({
+      outgoingSession: null,
+      incomingSession: s1Receiver.incomingSession,
+      nowMs: sim.now(),
+    }).allowed,
+    false
+  );
+
+  // Stop session 1
+  sim.tick();
+  sim.stopSession({ authUid: 'phoneA', sessionId: s1.sessionId, stoppedByRole: 'sender' });
+  assert.equal(sim.syncDevice('phoneB').engine.isVibrating, false);
+  sim.syncDevice('phoneA');
+
+  // 2) Reverse direction: User B initiates to User A
+  sim.tick();
+  const s2 = sim.createSession({
+    authUid: 'phoneB',
+    receiverUids: ['phoneA'],
+    rhythmId: 'pulse',
+  });
+
+  // Phone B (now sender) must NOT vibrate; Phone A (now receiver) MUST vibrate
+  const bCallsBefore = sim.ensureDevice('phoneB').startCalls.length;
+  const s2SenderB = sim.syncDevice('phoneB');
+  assert.equal(s2SenderB.engine.startCalls.length, bCallsBefore);
+  assert.equal(s2SenderB.engine.isVibrating, false);
+
+  const s2ReceiverA = sim.syncDevice('phoneA');
+  assert.equal(s2ReceiverA.engine.isVibrating, true);
+  assert.deepEqual(s2ReceiverA.engine.startCalls, [`${s2.sessionId}:pulse:medium`]);
+
+  // 3) Pending optimistic serverTimestamp (null) sorts ahead of older ended sessions
+  const oldEnded = {
+    sessionId: 'old_ended',
+    senderUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    status: 'ended',
+    createdAt: 1000,
+    updatedAt: 2000,
+  };
+  const pendingNew = {
+    sessionId: 'pending_new',
+    senderUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    status: 'waiting',
+    createdAt: null,
+    updatedAt: null,
+  };
+  const picked = selectRelevantTouchSessions([oldEnded, pendingNew], 'phoneA', 3000);
+  assert.equal(picked.outgoingSession?.sessionId, 'pending_new');
+});
+
+test('Clock skew calibration rescues valid new incoming sessions when receiver clock is ahead while blocking genuinely expired sessions', () => {
+  const sim = createRemoteTouchSimulator();
+  sim.addFriendship('phoneA', 'phoneB');
+
+  // Phone A sends a fresh session at T = serverNow; Phone B device clock is +5 minutes ahead!
+  const freshSession = sim.createSession({
+    authUid: 'phoneA',
+    receiverUids: ['phoneB'],
+    rhythmId: 'double-beat',
+    intensityId: 'heavy',
+  });
+  const serverNow = sim.now();
+  const receiverLocalClockMs = serverNow + 5 * 60 * 1000;
+
+  // Before calibration (clockOffsetMs = null / 0): session appears stale due to fast local clock
+  assert.equal(
+    isRemoteSessionStale(freshSession, receiverLocalClockMs, SESSION_SAFETY_TIMEOUT_MS, 0),
+    true
+  );
+  assert.equal(
+    needsServerClockCalibration([freshSession], 'phoneB', receiverLocalClockMs, null),
+    true
+  );
+  const uncalibrated = selectRelevantTouchSessions(
+    [freshSession],
+    'phoneB',
+    receiverLocalClockMs,
+    { clockOffsetMs: 0 }
+  );
+  assert.equal(uncalibrated.incomingSession, null);
+
+  // Measure signed server clock offset (serverNow - receiverLocalClockMs = -300,000 ms)
+  const calibratedOffsetMs = computeClockOffsetMs(serverNow, receiverLocalClockMs);
+  assert.equal(calibratedOffsetMs, -5 * 60 * 1000);
+  assert.equal(
+    needsServerClockCalibration(
+      [freshSession],
+      'phoneB',
+      receiverLocalClockMs,
+      calibratedOffsetMs
+    ),
+    false
+  );
+
+  // Calibrated receiver accepts valid new session (sender Phone A still stays silent)
+  sim.tick(2000);
+  const receiverLocalAfter2s = sim.now() + 5 * 60 * 1000;
+  assert.equal(
+    isRemoteSessionStale(
+      freshSession,
+      receiverLocalAfter2s,
+      SESSION_SAFETY_TIMEOUT_MS,
+      calibratedOffsetMs
+    ),
+    false
+  );
+  const calibrated = selectRelevantTouchSessions(
+    [freshSession],
+    'phoneB',
+    receiverLocalAfter2s,
+    { clockOffsetMs: calibratedOffsetMs }
+  );
+  assert.equal(calibrated.incomingSession?.sessionId, freshSession.sessionId);
+  assert.equal(sim.syncDevice('phoneA').engine.startCalls.length, 0);
+
+  // Genuinely expired session (>120s old on server clock) stays blocked even after calibration
+  const expiredServerSession = {
+    ...freshSession,
+    sessionId: 'sess_expired_real',
+    createdAt: sim.now() - (SESSION_SAFETY_TIMEOUT_MS + 5000),
+    updatedAt: sim.now() - (SESSION_SAFETY_TIMEOUT_MS + 5000),
+  };
+  assert.equal(
+    isRemoteSessionStale(
+      expiredServerSession,
+      receiverLocalAfter2s,
+      SESSION_SAFETY_TIMEOUT_MS,
+      calibratedOffsetMs
+    ),
+    true
+  );
+  const expiredPick = selectRelevantTouchSessions(
+    [expiredServerSession],
+    'phoneB',
+    receiverLocalAfter2s,
+    { clockOffsetMs: calibratedOffsetMs }
+  );
+  assert.equal(expiredPick.incomingSession, null);
+
+  // Conflict check respects calibrated offset (calibrated non-stale incoming still blocks outgoing conflict)
+  assert.equal(
+    canStartNewOutgoingSession({
+      outgoingSession: null,
+      incomingSession: freshSession,
+      nowMs: receiverLocalAfter2s,
+      clockOffsetMs: calibratedOffsetMs,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canStartNewOutgoingSession({
+      outgoingSession: null,
+      incomingSession: expiredServerSession,
+      nowMs: receiverLocalAfter2s,
+      clockOffsetMs: calibratedOffsetMs,
+    }).allowed,
+    true
+  );
+});

@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "jode-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true,
+  // Free-plan safe: no Durable Objects, paid KV/Queues, or custom CPU limits configured.
+  "vars": {
+    "FIREBASE_PROJECT_ID": "jode-1806",
+    "ENVIRONMENT": "development"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

@@ -1,0 +1,7 @@
+# Local development variables for `wrangler dev`
+# Copy to `workers/.dev.vars` (gitignored) and fill in real values when testing FCM OAuth later.
+# NEVER commit real service account keys or paste them into `wrangler.jsonc` or mobile code.
+
+FIREBASE_PROJECT_ID=jode-1806
+# Single-line JSON string downloaded from Firebase Console -> Project Settings -> Service Accounts
+# FIREBASE_SERVICE_ACCOUNT_JSON={"type":"service_account","project_id":"jode-1806","private_key_id":"...","private_key":"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n","client_email":"firebase-adminsdk-xxxx@jode-1806.iam.gserviceaccount.com","token_uri":"https://oauth2.googleapis.com/token"}

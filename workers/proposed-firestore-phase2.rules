@@ -1,0 +1,611 @@
+rules_version = '2';
+
+// PROPOSED FIRESTORE RULES FOR PHASE 2 (DO NOT DEPLOY YET; KEEP d:\JoDe\firestore.rules UNTOUCHED)
+// Adds owner-private device token storage (`users/{uid}/devices/{deviceId}`),
+// backend-only token ownership claims (`fcmTokenClaims/{tokenHash}`),
+// and owner-private incoming touch/notification preferences (`userPreferences/{uid}`).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // 4-20 chars: lowercase letters, numbers, and underscores only.
+    function isValidJoDeId(id) {
+      return id is string && id.matches('^[a-z0-9_]{4,20}$');
+    }
+
+    // Rolling 7-day window: allow at most 2 successful JoDe ID changes in any 7-day period.
+    function canChangeJoDeIdRolling7Days(change2At, serverNow) {
+      return change2At == null
+        || (
+          change2At is timestamp
+          && change2At <= serverNow - duration.value(7, 'd')
+        );
+    }
+
+    function hasAllowedUserFields(data) {
+      return data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'joDeId',
+        'joDeIdCreatedAt',
+        'joDeIdChange1At',
+        'joDeIdChange2At',
+        'updatedAt'
+      ]);
+    }
+
+    function hasAllowedMappingFields(data) {
+      return data.keys().hasOnly([
+        'uid',
+        'joDeId',
+        'displayName',
+        'updatedAt'
+      ]);
+    }
+
+    function hasAllowedUserPreferencesFields(data) {
+      return data.keys().hasOnly([
+        'uid',
+        'incomingPermissionMode',
+        'allowedSenderUids',
+        'notificationSoundEnabled',
+        'notificationPreviewEnabled',
+        'vibrationEnabled',
+        'lockScreenVisibility',
+        'customNotificationMessage',
+        'updatedAt'
+      ]);
+    }
+
+    function isPairIdMember(pairId) {
+      return isSignedIn()
+        && pairId.split('_').size() == 2
+        && request.auth.uid in pairId.split('_');
+    }
+
+    function isCanonicalPair(pairId, uidA, uidB) {
+      return uidA is string
+        && uidB is string
+        && uidA != uidB
+        && !uidA.matches('.*_.*')
+        && !uidB.matches('.*_.*')
+        && (
+          (uidA < uidB && pairId == uidA + '_' + uidB)
+          || (uidB < uidA && pairId == uidB + '_' + uidA)
+        );
+    }
+
+    function hasSortedParticipants(listData, uidA, uidB) {
+      return listData is list
+        && listData.size() == 2
+        && (
+          (uidA < uidB && listData[0] == uidA && listData[1] == uidB)
+          || (uidB < uidA && listData[0] == uidB && listData[1] == uidA)
+        );
+    }
+
+    function hasAllowedFriendRequestFields(data) {
+      return data.keys().hasOnly([
+        'pairId',
+        'participantIds',
+        'senderUid',
+        'receiverUid',
+        'senderJoDeId',
+        'senderDisplayName',
+        'receiverJoDeId',
+        'receiverDisplayName',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function hasValidDirEntry(dirDoc, expectedUid, expectedDisplayName) {
+      return dirDoc.data.uid == expectedUid
+        && (
+          !('displayName' in dirDoc.data)
+          || !(dirDoc.data.displayName is string)
+          || dirDoc.data.displayName.size() == 0
+          || dirDoc.data.displayName == expectedDisplayName
+        );
+    }
+
+    function hasValidFriendRequestIdentities(data, callerUid) {
+      return isValidJoDeId(data.senderJoDeId)
+        && isValidJoDeId(data.receiverJoDeId)
+        && data.senderDisplayName is string
+        && data.senderDisplayName.size() > 0
+        && data.receiverDisplayName is string
+        && data.receiverDisplayName.size() > 0
+        && hasValidDirEntry(
+          get(/databases/$(database)/documents/joDeIds/$(data.senderJoDeId)),
+          callerUid,
+          data.senderDisplayName
+        )
+        && hasValidDirEntry(
+          get(/databases/$(database)/documents/joDeIds/$(data.receiverJoDeId)),
+          data.receiverUid,
+          data.receiverDisplayName
+        );
+    }
+
+    function hasImmutableFriendRequestMetadata(nextData, prevData) {
+      return nextData.senderUid == prevData.senderUid
+        && nextData.receiverUid == prevData.receiverUid
+        && nextData.senderJoDeId == prevData.senderJoDeId
+        && nextData.senderDisplayName == prevData.senderDisplayName
+        && nextData.receiverJoDeId == prevData.receiverJoDeId
+        && nextData.receiverDisplayName == prevData.receiverDisplayName
+        && nextData.createdAt == prevData.createdAt;
+    }
+
+    function hasAllowedFriendshipFields(data) {
+      return data.keys().hasOnly([
+        'friendshipId',
+        'userIds',
+        'user1Uid',
+        'user1JoDeId',
+        'user1DisplayName',
+        'user2Uid',
+        'user2JoDeId',
+        'user2DisplayName',
+        'initiatedBy',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function isFriendPair(uidA, uidB) {
+      return uidA is string
+        && uidB is string
+        && uidA != uidB
+        && !uidA.matches('.*_.*')
+        && !uidB.matches('.*_.*')
+        && (
+          (uidA < uidB && exists(/databases/$(database)/documents/friendships/$(uidA + '_' + uidB)))
+          || (uidB < uidA && exists(/databases/$(database)/documents/friendships/$(uidB + '_' + uidA)))
+        );
+    }
+
+    function allReceiversAreFriends(senderUid, receiverUids) {
+      return receiverUids is list
+        && receiverUids.size() >= 1
+        && receiverUids.size() <= 8
+        && receiverUids.toSet().size() == receiverUids.size()
+        && isFriendPair(senderUid, receiverUids[0])
+        && (receiverUids.size() < 2 || isFriendPair(senderUid, receiverUids[1]))
+        && (receiverUids.size() < 3 || isFriendPair(senderUid, receiverUids[2]))
+        && (receiverUids.size() < 4 || isFriendPair(senderUid, receiverUids[3]))
+        && (receiverUids.size() < 5 || isFriendPair(senderUid, receiverUids[4]))
+        && (receiverUids.size() < 6 || isFriendPair(senderUid, receiverUids[5]))
+        && (receiverUids.size() < 7 || isFriendPair(senderUid, receiverUids[6]))
+        && (receiverUids.size() < 8 || isFriendPair(senderUid, receiverUids[7]));
+    }
+
+    function matchesParticipantList(senderUid, receiverUids, participantIds) {
+      return participantIds is list
+        && participantIds.size() == receiverUids.size() + 1
+        && participantIds.toSet().size() == participantIds.size()
+        && participantIds[0] == senderUid
+        && participantIds[1] == receiverUids[0]
+        && (receiverUids.size() < 2 || participantIds[2] == receiverUids[1])
+        && (receiverUids.size() < 3 || participantIds[3] == receiverUids[2])
+        && (receiverUids.size() < 4 || participantIds[4] == receiverUids[3])
+        && (receiverUids.size() < 5 || participantIds[5] == receiverUids[4])
+        && (receiverUids.size() < 6 || participantIds[6] == receiverUids[5])
+        && (receiverUids.size() < 7 || participantIds[7] == receiverUids[6])
+        && (receiverUids.size() < 8 || participantIds[8] == receiverUids[7]);
+    }
+
+    function isValidRhythmId(rhythmId) {
+      return rhythmId in ['steady', 'pulse', 'double-beat', 'rapid'];
+    }
+
+    function isValidIntensityId(intensityId) {
+      return intensityId in ['light', 'medium', 'heavy', 'soft', 'rigid'];
+    }
+
+    function hasAllowedTouchSessionFields(data) {
+      return data.keys().hasOnly([
+        'sessionId',
+        'senderUid',
+        'senderDisplayName',
+        'senderIdentityVisible',
+        'customMessage',
+        'receiverUids',
+        'participantIds',
+        'activeReceiverUids',
+        'rhythmId',
+        'intensityId',
+        'mode',
+        'status',
+        'stoppedByUid',
+        'stoppedByRole',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function hasImmutableTouchSessionCore(nextData, prevData) {
+      return nextData.sessionId == prevData.sessionId
+        && nextData.senderUid == prevData.senderUid
+        && nextData.senderDisplayName == prevData.senderDisplayName
+        && nextData.senderIdentityVisible == prevData.senderIdentityVisible
+        && nextData.customMessage == prevData.customMessage
+        && nextData.receiverUids == prevData.receiverUids
+        && nextData.participantIds == prevData.participantIds
+        && nextData.mode == prevData.mode
+        && nextData.createdAt == prevData.createdAt;
+    }
+
+    function matchesAcceptedFriendRequest(friendshipData, reqData, pairId, callerUid) {
+      return reqData.status == 'pending'
+        && reqData.receiverUid == callerUid
+        && friendshipData.friendshipId == pairId
+        && friendshipData.userIds == reqData.participantIds
+        && friendshipData.userIds is list
+        && friendshipData.userIds.size() == 2
+        && friendshipData.user1Uid == friendshipData.userIds[0]
+        && friendshipData.user2Uid == friendshipData.userIds[1]
+        && friendshipData.initiatedBy == reqData.senderUid
+        && friendshipData.status == 'accepted'
+        && (
+          (
+            friendshipData.user1Uid == reqData.senderUid
+            && friendshipData.user1JoDeId == reqData.senderJoDeId
+            && friendshipData.user1DisplayName == reqData.senderDisplayName
+            && friendshipData.user2Uid == reqData.receiverUid
+            && friendshipData.user2JoDeId == reqData.receiverJoDeId
+            && friendshipData.user2DisplayName == reqData.receiverDisplayName
+          )
+          ||
+          (
+            friendshipData.user1Uid == reqData.receiverUid
+            && friendshipData.user1JoDeId == reqData.receiverJoDeId
+            && friendshipData.user1DisplayName == reqData.receiverDisplayName
+            && friendshipData.user2Uid == reqData.senderUid
+            && friendshipData.user2JoDeId == reqData.senderJoDeId
+            && friendshipData.user2DisplayName == reqData.senderDisplayName
+          )
+        );
+    }
+
+    // Private user profile (never exposes email or FCM tokens, never readable by other users)
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+
+      // Initial profile + initial JoDe ID creation (does NOT count as a change)
+      allow create: if isOwner(uid)
+        && hasAllowedUserFields(request.resource.data)
+        && request.resource.data.uid == uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && isValidJoDeId(request.resource.data.joDeId)
+        && request.resource.data.joDeIdCreatedAt == request.time
+        && request.resource.data.joDeIdChange1At == null
+        && request.resource.data.joDeIdChange2At == null
+        && request.resource.data.updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId))
+        && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.displayName == request.resource.data.displayName;
+
+      // Update profile (initial setup, rolling 7-day JoDe ID swap, or displayName sync)
+      allow update: if isOwner(uid)
+        && hasAllowedUserFields(request.resource.data)
+        && request.resource.data.uid == uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            resource.data.joDeId == null
+            && isValidJoDeId(request.resource.data.joDeId)
+            && request.resource.data.joDeIdCreatedAt == request.time
+            && request.resource.data.joDeIdChange1At == null
+            && request.resource.data.joDeIdChange2At == null
+            && existsAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId))
+            && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.uid == uid
+            && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.displayName == request.resource.data.displayName
+          )
+          ||
+          (
+            resource.data.joDeId is string
+            && isValidJoDeId(request.resource.data.joDeId)
+            && request.resource.data.joDeId != resource.data.joDeId
+            && request.resource.data.joDeIdCreatedAt == resource.data.joDeIdCreatedAt
+            && canChangeJoDeIdRolling7Days(resource.data.joDeIdChange2At, request.time)
+            && request.resource.data.joDeIdChange1At == request.time
+            && request.resource.data.joDeIdChange2At == resource.data.joDeIdChange1At
+            && existsAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId))
+            && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.uid == uid
+            && getAfter(/databases/$(database)/documents/joDeIds/$(request.resource.data.joDeId)).data.displayName == request.resource.data.displayName
+            && !existsAfter(/databases/$(database)/documents/joDeIds/$(resource.data.joDeId))
+          )
+          ||
+          (
+            request.resource.data.joDeId == resource.data.joDeId
+            && request.resource.data.joDeIdCreatedAt == resource.data.joDeIdCreatedAt
+            && request.resource.data.joDeIdChange1At == resource.data.joDeIdChange1At
+            && request.resource.data.joDeIdChange2At == resource.data.joDeIdChange2At
+            && (
+              resource.data.joDeId == null
+              || getAfter(/databases/$(database)/documents/joDeIds/$(resource.data.joDeId)).data.displayName == request.resource.data.displayName
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // NEW IN PHASE 2: Owner-private registered devices / FCM tokens.
+      // Never readable or writable by other users; all mutations go through the
+      // Worker service account so `fcmTokenClaims` ownership stays atomic.
+      match /devices/{deviceId} {
+        allow read: if isOwner(uid);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // NEW IN PHASE 2: Backend-only cross-user FCM token ownership index.
+    // Completely locked to clients; only Worker service account can read/write.
+    match /fcmTokenClaims/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // NEW IN PHASE 2 (Concurrency Lock): Backend-only per-sender active session lock.
+    // Prevents simultaneous outgoing touch sessions via atomic :commit preconditions.
+    match /activeSessionLocks/{uid} {
+      allow read, write: if false;
+    }
+
+    // NEW IN PHASE 2: Private incoming touch privacy & notification preferences.
+    // Readable/writable only by the owning user (and by the Worker for backend checks).
+    match /userPreferences/{uid} {
+      allow read: if isOwner(uid);
+
+      allow create, update: if isOwner(uid)
+        && hasAllowedUserPreferencesFields(request.resource.data)
+        && request.resource.data.uid == uid
+        && request.resource.data.incomingPermissionMode in ['all', 'selected', 'nobody']
+        && request.resource.data.allowedSenderUids is list
+        && request.resource.data.allowedSenderUids.size() <= 200
+        && request.resource.data.notificationSoundEnabled is bool
+        && request.resource.data.notificationPreviewEnabled is bool
+        && request.resource.data.vibrationEnabled is bool
+        && request.resource.data.lockScreenVisibility in ['public', 'private', 'secret']
+        && request.resource.data.customNotificationMessage is string
+        && request.resource.data.customNotificationMessage.size() <= 140
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // Unique normalized JoDe ID reservation mapping (never stores email or tokens)
+    match /joDeIds/{normalizedId} {
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidJoDeId(normalizedId)
+        && !exists(/databases/$(database)/documents/joDeIds/$(normalizedId))
+        && hasAllowedMappingFields(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.joDeId == normalizedId
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.joDeId == normalizedId;
+
+      allow update: if isSignedIn()
+        && resource.data.uid == request.auth.uid
+        && hasAllowedMappingFields(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.joDeId == resource.data.joDeId
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.joDeId == normalizedId
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName == request.resource.data.displayName;
+
+      allow delete: if isSignedIn()
+        && resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.joDeId != normalizedId;
+    }
+
+    // Friend requests (canonical pairId = min(uidA, uidB) + "_" + max(uidA, uidB))
+    match /friendRequests/{pairId} {
+      allow get: if isPairIdMember(pairId);
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.participantIds;
+
+      allow create: if isSignedIn()
+        && !exists(/databases/$(database)/documents/friendRequests/$(pairId))
+        && !exists(/databases/$(database)/documents/friendships/$(pairId))
+        && hasAllowedFriendRequestFields(request.resource.data)
+        && request.resource.data.pairId == pairId
+        && request.resource.data.senderUid == request.auth.uid
+        && request.resource.data.receiverUid is string
+        && request.resource.data.receiverUid != request.auth.uid
+        && isCanonicalPair(pairId, request.resource.data.senderUid, request.resource.data.receiverUid)
+        && hasSortedParticipants(request.resource.data.participantIds, request.resource.data.senderUid, request.resource.data.receiverUid)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && hasValidFriendRequestIdentities(request.resource.data, request.auth.uid);
+
+      allow update: if isSignedIn()
+        && hasAllowedFriendRequestFields(request.resource.data)
+        && request.resource.data.pairId == resource.data.pairId
+        && request.resource.data.participantIds == resource.data.participantIds
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            resource.data.status == 'pending'
+            && request.auth.uid == resource.data.receiverUid
+            && request.resource.data.status == 'accepted'
+            && hasImmutableFriendRequestMetadata(request.resource.data, resource.data)
+            && existsAfter(/databases/$(database)/documents/friendships/$(pairId))
+            && getAfter(/databases/$(database)/documents/friendships/$(pairId)).data.userIds == resource.data.participantIds
+          )
+          ||
+          (
+            resource.data.status == 'pending'
+            && request.auth.uid == resource.data.receiverUid
+            && request.resource.data.status == 'declined'
+            && hasImmutableFriendRequestMetadata(request.resource.data, resource.data)
+          )
+          ||
+          (
+            resource.data.status == 'pending'
+            && request.auth.uid == resource.data.senderUid
+            && request.resource.data.status == 'cancelled'
+            && hasImmutableFriendRequestMetadata(request.resource.data, resource.data)
+          )
+          ||
+          (
+            resource.data.status in ['declined', 'cancelled', 'accepted']
+            && !exists(/databases/$(database)/documents/friendships/$(pairId))
+            && request.auth.uid in resource.data.participantIds
+            && request.resource.data.senderUid == request.auth.uid
+            && request.resource.data.receiverUid in resource.data.participantIds
+            && request.resource.data.receiverUid != request.auth.uid
+            && request.resource.data.status == 'pending'
+            && request.resource.data.createdAt == request.time
+            && hasValidFriendRequestIdentities(request.resource.data, request.auth.uid)
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // Mutual friendships (canonical pairId = min(uidA, uidB) + "_" + max(uidA, uidB))
+    match /friendships/{pairId} {
+      allow get: if isPairIdMember(pairId);
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.userIds;
+
+      allow create: if isSignedIn()
+        && !exists(/databases/$(database)/documents/friendships/$(pairId))
+        && exists(/databases/$(database)/documents/friendRequests/$(pairId))
+        && hasAllowedFriendshipFields(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/friendRequests/$(pairId)).data.status == 'accepted'
+        && matchesAcceptedFriendRequest(
+          request.resource.data,
+          get(/databases/$(database)/documents/friendRequests/$(pairId)).data,
+          pairId,
+          request.auth.uid
+        );
+
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && request.auth.uid in resource.data.userIds;
+    }
+
+    // Real-time remote Continuous Wave touch sessions
+    match /touchSessions/{sessionId} {
+      allow read: if isSignedIn()
+        && request.auth.uid in resource.data.participantIds;
+
+      allow create: if isSignedIn()
+        && hasAllowedTouchSessionFields(request.resource.data)
+        && request.resource.data.sessionId == sessionId
+        && request.resource.data.senderUid == request.auth.uid
+        && request.resource.data.senderIdentityVisible is bool
+        && request.resource.data.senderDisplayName is string
+        && request.resource.data.senderDisplayName.size() > 0
+        && request.resource.data.customMessage is string
+        && request.resource.data.customMessage.size() <= 140
+        && isValidRhythmId(request.resource.data.rhythmId)
+        && isValidIntensityId(request.resource.data.intensityId)
+        && request.resource.data.mode == 'continuous'
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.activeReceiverUids is list
+        && request.resource.data.activeReceiverUids.size() == 0
+        && request.resource.data.stoppedByUid == null
+        && request.resource.data.stoppedByRole == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && allReceiversAreFriends(request.auth.uid, request.resource.data.receiverUids)
+        && matchesParticipantList(
+          request.auth.uid,
+          request.resource.data.receiverUids,
+          request.resource.data.participantIds
+        );
+
+      allow update: if isSignedIn()
+        && resource.data.status in ['waiting', 'active']
+        && hasAllowedTouchSessionFields(request.resource.data)
+        && hasImmutableTouchSessionCore(request.resource.data, resource.data)
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            request.auth.uid == resource.data.senderUid
+            && request.resource.data.activeReceiverUids == resource.data.activeReceiverUids
+            && isValidRhythmId(request.resource.data.rhythmId)
+            && isValidIntensityId(request.resource.data.intensityId)
+            && (
+              (
+                request.resource.data.status == resource.data.status
+                && request.resource.data.stoppedByUid == null
+                && request.resource.data.stoppedByRole == null
+              )
+              ||
+              (
+                request.resource.data.status == 'ended'
+                && request.resource.data.stoppedByUid == request.auth.uid
+                && request.resource.data.stoppedByRole in ['sender', 'timeout', 'system']
+              )
+            )
+          )
+          ||
+          (
+            request.auth.uid in resource.data.receiverUids
+            && request.resource.data.rhythmId == resource.data.rhythmId
+            && request.resource.data.intensityId == resource.data.intensityId
+            && (
+              (
+                request.resource.data.status == 'active'
+                && resource.data.activeReceiverUids is list
+                && request.resource.data.activeReceiverUids is list
+                && (
+                  (
+                    request.auth.uid in resource.data.activeReceiverUids
+                    && request.resource.data.activeReceiverUids == resource.data.activeReceiverUids
+                  )
+                  ||
+                  (
+                    !(request.auth.uid in resource.data.activeReceiverUids)
+                    && request.resource.data.activeReceiverUids == resource.data.activeReceiverUids.concat([request.auth.uid])
+                  )
+                )
+                && request.resource.data.stoppedByUid == null
+                && request.resource.data.stoppedByRole == null
+              )
+              ||
+              (
+                request.resource.data.status == 'ended'
+                && request.resource.data.activeReceiverUids == resource.data.activeReceiverUids
+                && request.resource.data.stoppedByUid == request.auth.uid
+                && request.resource.data.stoppedByRole in ['receiver', 'timeout', 'system']
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
