@@ -1,12 +1,88 @@
 const FIRESTORE_BASE_ORIGIN = 'https://firestore.googleapis.com/v1';
 
 export class FirestoreRestError extends Error {
-  constructor(message, code = 'firestore-error', status = 502) {
+  constructor(message, code = 'firestore-error', status = 502, details = null) {
     super(message);
     this.name = 'FirestoreRestError';
     this.code = code;
     this.status = status;
+    this.details = details;
   }
+}
+
+function sanitizeFirestoreDiagnostic(rawText) {
+  if (typeof rawText !== 'string') return '';
+  return rawText
+    .replace(/-----BEGIN[\s\S]*?PRIVATE KEY-----[\s\S]*?(?:-----END[^\r\n]*|$)/gi, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9\-._]+/g, '[REDACTED_OAUTH_TOKEN]')
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/[A-Za-z0-9_\-:]{80,}/g, '[REDACTED_TOKEN]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+async function extractFirestoreErrorDetails(res, operation) {
+  let rawBody = '';
+  try {
+    if (typeof res.text === 'function') {
+      rawBody = await res.text();
+    } else if (typeof res.json === 'function') {
+      rawBody = JSON.stringify(await res.json());
+    }
+  } catch {
+    rawBody = '';
+  }
+
+  let googleCode = res.status;
+  let googleStatus = '';
+  let rawMessage = '';
+
+  if (rawBody) {
+    try {
+      const parsed = JSON.parse(rawBody);
+      const errObj = Array.isArray(parsed)
+        ? parsed.find((entry) => entry?.error)?.error
+        : parsed?.error;
+      if (errObj && typeof errObj === 'object') {
+        if (typeof errObj.code === 'number' && Number.isFinite(errObj.code)) {
+          googleCode = errObj.code;
+        }
+        if (typeof errObj.status === 'string') {
+          googleStatus = errObj.status.replace(/[^A-Z0-9_]/gi, '').slice(0, 64);
+        }
+        if (typeof errObj.message === 'string') {
+          rawMessage = errObj.message;
+        }
+      }
+    } catch {
+      rawMessage = rawBody;
+    }
+  }
+
+  const googleMessage = sanitizeFirestoreDiagnostic(rawMessage);
+  return {
+    operation,
+    httpStatus: res.status,
+    googleCode,
+    googleStatus: googleStatus || null,
+    googleMessage: googleMessage || null,
+  };
+}
+
+async function buildFirestoreRestError(
+  res,
+  operation,
+  publicMessage,
+  errorCode,
+  publicStatus
+) {
+  const details = await extractFirestoreErrorDetails(res, operation);
+  console.error(
+    `[FirestoreREST] op=${details.operation} http=${details.httpStatus} googleCode=${details.googleCode} googleStatus=${details.googleStatus || 'UNKNOWN'} message="${details.googleMessage || 'none'}"`
+  );
+  return new FirestoreRestError(publicMessage, errorCode, publicStatus, details);
 }
 
 export function encodeFirestoreValue(value) {
@@ -156,7 +232,9 @@ export function createFirestoreRestClient({
       return { exists: false, id: cleanPath.split('/').pop(), path: cleanPath, data: null };
     }
     if (!res.ok) {
-      throw new FirestoreRestError(
+      throw await buildFirestoreRestError(
+        res,
+        'getDocument',
         'Failed to read Firestore document.',
         'firestore-read-failed',
         res.status === 403 ? 403 : 502
@@ -182,7 +260,9 @@ export function createFirestoreRestClient({
       }),
     });
     if (!res.ok) {
-      throw new FirestoreRestError(
+      throw await buildFirestoreRestError(
+        res,
+        'batchGetDocuments',
         'Failed to batch-read Firestore documents.',
         'firestore-batch-read-failed',
         502
@@ -227,7 +307,9 @@ export function createFirestoreRestClient({
       return [];
     }
     if (!res.ok) {
-      throw new FirestoreRestError(
+      throw await buildFirestoreRestError(
+        res,
+        'listDocuments',
         'Failed to list Firestore documents.',
         'firestore-list-failed',
         502
@@ -251,7 +333,9 @@ export function createFirestoreRestClient({
       body: JSON.stringify({ structuredQuery }),
     });
     if (!res.ok) {
-      throw new FirestoreRestError(
+      throw await buildFirestoreRestError(
+        res,
+        'runQuery',
         'Failed to query Firestore documents.',
         'firestore-query-failed',
         502
@@ -280,14 +364,18 @@ export function createFirestoreRestClient({
       body: JSON.stringify({ writes }),
     });
     if (res.status === 409 || res.status === 412) {
+      const details = await extractFirestoreErrorDetails(res, 'commit');
       throw new FirestoreRestError(
         'Document changed concurrently; please retry.',
         'firestore-conflict',
-        409
+        409,
+        details
       );
     }
     if (!res.ok) {
-      throw new FirestoreRestError(
+      throw await buildFirestoreRestError(
+        res,
+        'commit',
         'Failed to commit Firestore write.',
         'firestore-commit-failed',
         res.status === 403 ? 403 : 502

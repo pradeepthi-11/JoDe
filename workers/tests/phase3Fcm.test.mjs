@@ -5,8 +5,10 @@ import { startNodeServer } from '../src/server.js';
 import { clearJwksCache } from '../src/auth/firebaseIdToken.js';
 import { clearGoogleAccessTokenCache } from '../src/auth/googleOAuth.js';
 import {
+  createFirestoreRestClient,
   decodeFirestoreValue,
   encodeFirestoreFields,
+  FirestoreRestError,
 } from '../src/services/firestoreRest.js';
 import {
   buildPairId,
@@ -593,5 +595,113 @@ test('Render Node HTTP server adapter serves GET /, GET /health, and rejects una
     assert.equal(postRes.status, 401);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('FirestoreRestClient captures safe HTTP 400, 403, and 429 diagnostics without leaking credentials', async () => {
+  const secretToken = 'ya29.super-secret-oauth-token-should-never-log-1234567890';
+  const loggedLines = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => {
+    loggedLines.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    const cases = [
+      {
+        httpStatus: 400,
+        googleCode: 400,
+        googleStatus: 'INVALID_ARGUMENT',
+        googleMessage: 'Invalid Write: update_transforms requires valid fields',
+        expectedPublicStatus: 502,
+      },
+      {
+        httpStatus: 403,
+        googleCode: 403,
+        googleStatus: 'PERMISSION_DENIED',
+        googleMessage: `Missing or insufficient permissions for account admin@jode-1806.iam.gserviceaccount.com with Bearer ${secretToken}`,
+        expectedPublicStatus: 403,
+      },
+      {
+        httpStatus: 429,
+        googleCode: 429,
+        googleStatus: 'RESOURCE_EXHAUSTED',
+        googleMessage: 'Quota exceeded for writes on project jode-1806',
+        expectedPublicStatus: 502,
+      },
+    ];
+
+    for (const c of cases) {
+      const client = createFirestoreRestClient({
+        projectId: PROJECT_ID,
+        getAccessToken: async () => secretToken,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: c.googleCode,
+                status: c.googleStatus,
+                message: c.googleMessage,
+              },
+            }),
+            { status: c.httpStatus, headers: { 'Content-Type': 'application/json' } }
+          ),
+      });
+
+      await assert.rejects(
+        () => client.commit([client.makeSetWrite('touchSessions/sess_1', { status: 'waiting' })]),
+        (err) => {
+          assert.ok(err instanceof FirestoreRestError);
+          assert.equal(err.code, 'firestore-commit-failed');
+          assert.equal(err.message, 'Failed to commit Firestore write.');
+          assert.equal(err.status, c.expectedPublicStatus);
+          assert.equal(err.details.operation, 'commit');
+          assert.equal(err.details.httpStatus, c.httpStatus);
+          assert.equal(err.details.googleCode, c.googleCode);
+          assert.equal(err.details.googleStatus, c.googleStatus);
+          assert.ok(err.details.googleMessage);
+          assert.equal(err.details.googleMessage.includes(secretToken), false);
+          assert.equal(err.details.googleMessage.includes('admin@jode-1806'), false);
+          return true;
+        }
+      );
+    }
+
+    // Verify getDocument, batchGetDocuments, and runQuery capture safe diagnostics on 403/400/429
+    const failingReadOps = [
+      { op: 'getDocument', status: 403, code: 'PERMISSION_DENIED', expectedCode: 'firestore-read-failed', fn: (c) => c.getDocument('users/u1') },
+      { op: 'batchGetDocuments', status: 400, code: 'INVALID_ARGUMENT', expectedCode: 'firestore-batch-read-failed', fn: (c) => c.batchGetDocuments(['users/u1']) },
+      { op: 'runQuery', status: 429, code: 'RESOURCE_EXHAUSTED', expectedCode: 'firestore-query-failed', fn: (c) => c.runQuery({ from: [{ collectionId: 'touchSessions' }] }) },
+    ];
+    for (const ro of failingReadOps) {
+      const client = createFirestoreRestClient({
+        projectId: PROJECT_ID,
+        getAccessToken: async () => secretToken,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ error: { code: ro.status, status: ro.code, message: `${ro.op} failure` } }),
+            { status: ro.status, headers: { 'Content-Type': 'application/json' } }
+          ),
+      });
+      await assert.rejects(
+        () => ro.fn(client),
+        (err) => {
+          assert.equal(err.code, ro.expectedCode);
+          assert.equal(err.details.operation, ro.op);
+          assert.equal(err.details.httpStatus, ro.status);
+          assert.equal(err.details.googleStatus, ro.code);
+          return true;
+        }
+      );
+    }
+
+    const combinedLogs = loggedLines.join('\n');
+    assert.equal(combinedLogs.includes(secretToken), false);
+    assert.equal(combinedLogs.includes('admin@jode-1806'), false);
+    assert.ok(combinedLogs.includes('http=400 googleCode=400 googleStatus=INVALID_ARGUMENT'));
+    assert.ok(combinedLogs.includes('http=403 googleCode=403 googleStatus=PERMISSION_DENIED'));
+    assert.ok(combinedLogs.includes('http=429 googleCode=429 googleStatus=RESOURCE_EXHAUSTED'));
+  } finally {
+    console.error = origConsoleError;
   }
 });
