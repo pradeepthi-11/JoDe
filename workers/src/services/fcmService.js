@@ -15,6 +15,25 @@ function computeVersionString(session, nowMs) {
   return String(nowMs);
 }
 
+function sanitizeFcmDiagnostic(rawText) {
+  if (typeof rawText !== 'string') return '';
+  return rawText
+    .replace(
+      /-----BEGIN[\s\S]*?PRIVATE KEY-----[\s\S]*?(?:-----END[^\r\n]*|$)/gi,
+      '[REDACTED_KEY]'
+    )
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9\-._]+/g, '[REDACTED_OAUTH_TOKEN]')
+    .replace(
+      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+      '[REDACTED_EMAIL]'
+    )
+    .replace(/[A-Za-z0-9_\-:]{40,}/g, '[REDACTED_TOKEN]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
 function parseFcmErrorCode(errBody) {
   const details = Array.isArray(errBody?.error?.details)
     ? errBody.error.details
@@ -113,9 +132,210 @@ async function removeInvalidDeviceRecord({ db, receiverUid, deviceDoc }) {
   try {
     await db.commit(writes);
     return true;
-  } catch {
+  } catch (err) {
+    const code = String(err?.code || 'cleanup-failed')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 48);
+    console.error(`[FCM] token_cleanup_failed code=${code || 'cleanup-failed'}`);
     return false;
   }
+}
+
+/**
+ * Builds the privacy-safe FCM v1 Android data-only payload for incoming friend requests.
+ * Excludes raw sender UID and omits senderDisplayName whenever privacy disallows it.
+ */
+export async function buildFriendRequestPushDataPayload({
+  friendRequest,
+  showSenderName = true,
+  nowMs = Date.now(),
+}) {
+  const version = computeVersionString(friendRequest, nowMs);
+  const senderUidHash = await sha256Hex(friendRequest.senderUid);
+  const safeSenderName = showSenderName
+    ? String(friendRequest.senderDisplayName || '').trim().slice(0, 80)
+    : '';
+  const visible = Boolean(showSenderName && safeSenderName);
+
+  return {
+    type: 'FRIEND_REQUEST',
+    requestId: String(friendRequest.pairId),
+    pairId: String(friendRequest.pairId),
+    requestVersion: version,
+    senderUidHash,
+    senderIdentityVisible: visible ? 'true' : 'false',
+    senderDisplayName: visible ? safeSenderName : '',
+    dispatchId: `${friendRequest.pairId}:FRIEND_REQUEST:${version}`,
+  };
+}
+
+async function sendDataPayloadToReceivers({
+  db,
+  projectId,
+  getFcmAccessToken,
+  fetchImpl = globalThis.fetch,
+  receiverUids,
+  excludeUid,
+  type,
+  entityId,
+  dataPayload,
+  androidConfigBuilder,
+}) {
+  const cleanReceivers = Array.from(
+    new Set(
+      (Array.isArray(receiverUids) ? receiverUids : [])
+        .map((u) => String(u || '').trim())
+        .filter((u) => u && u !== excludeUid)
+    )
+  );
+
+  if (cleanReceivers.length === 0 || typeof getFcmAccessToken !== 'function') {
+    return {
+      fcmDispatched: false,
+      reason: cleanReceivers.length === 0 ? 'no-receivers' : 'fcm-not-configured',
+      targetedReceiverCount: cleanReceivers.length,
+      deliveredDeviceCount: 0,
+      invalidTokensRemoved: 0,
+    };
+  }
+
+  let accessToken;
+  try {
+    accessToken = await getFcmAccessToken();
+  } catch (err) {
+    const errCode = String(err?.code || err?.name || 'oauth-failed')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 48);
+    console.error(
+      `[FCM] oauth_token_failed type=${type} sessionId=${entityId} code=${errCode || 'oauth-failed'}`
+    );
+    return {
+      fcmDispatched: false,
+      reason: 'fcm-not-configured',
+      targetedReceiverCount: cleanReceivers.length,
+      deliveredDeviceCount: 0,
+      invalidTokensRemoved: 0,
+    };
+  }
+
+  const deviceLists = await Promise.all(
+    cleanReceivers.map(async (receiverUid) => {
+      const docs = await db.listDocuments(`users/${receiverUid}/devices`, 50);
+      return docs.map((doc) => ({ receiverUid, doc }));
+    })
+  );
+
+  const seenTokens = new Set();
+  const targetEntries = [];
+  for (const list of deviceLists) {
+    for (const entry of list) {
+      const tokenOwnerUid = String(
+        entry.doc.data?.uid || entry.receiverUid || ''
+      ).trim();
+      const fcmToken = String(entry.doc.data?.fcmToken || '').trim();
+      if (
+        !fcmToken ||
+        tokenOwnerUid !== entry.receiverUid ||
+        tokenOwnerUid === excludeUid ||
+        seenTokens.has(fcmToken)
+      ) {
+        continue;
+      }
+      seenTokens.add(fcmToken);
+      targetEntries.push(entry);
+    }
+  }
+
+  if (targetEntries.length === 0) {
+    return {
+      fcmDispatched: false,
+      reason: 'no-registered-devices',
+      targetedReceiverCount: cleanReceivers.length,
+      deliveredDeviceCount: 0,
+      invalidTokensRemoved: 0,
+    };
+  }
+
+  const fcmUrl = `${FCM_SEND_BASE}/${encodeURIComponent(projectId)}/messages:send`;
+  let deliveredDeviceCount = 0;
+  let invalidTokensRemoved = 0;
+
+  await Promise.all(
+    targetEntries.map(async ({ receiverUid, doc }) => {
+      const fcmToken = String(doc.data.fcmToken).trim();
+      const fcmBody = {
+        message: {
+          token: fcmToken,
+          data: dataPayload,
+          android: androidConfigBuilder(),
+        },
+      };
+
+      let res;
+      try {
+        res = await fetchImpl(fcmUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(fcmBody),
+        });
+      } catch (err) {
+        const errName = String(err?.name || 'FetchError')
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 48);
+        console.error(
+          `[FCM] delivery_network_error type=${type} sessionId=${entityId} error=${errName || 'FetchError'}`
+        );
+        return;
+      }
+
+      if (res.ok) {
+        deliveredDeviceCount += 1;
+        return;
+      }
+
+      let errBody = null;
+      try {
+        errBody = await res.json();
+      } catch {
+        errBody = null;
+      }
+
+      const fcmCode =
+        parseFcmErrorCode(errBody).replace(/[^A-Z0-9_]/gi, '').slice(0, 64) ||
+        'UNKNOWN';
+      const googleStatus =
+        typeof errBody?.error?.status === 'string'
+          ? errBody.error.status.replace(/[^A-Z0-9_]/gi, '').slice(0, 64)
+          : 'UNKNOWN';
+      const safeMessage = sanitizeFcmDiagnostic(errBody?.error?.message || '');
+
+      let removed = false;
+      if (isInvalidOrUnregisteredTokenError(res.status, errBody)) {
+        removed = await removeInvalidDeviceRecord({
+          db,
+          receiverUid,
+          deviceDoc: doc,
+        });
+        if (removed) {
+          invalidTokensRemoved += 1;
+        }
+      }
+
+      console.error(
+        `[FCM] delivery_failed type=${type} sessionId=${entityId} http=${res.status} fcmCode=${fcmCode} googleStatus=${googleStatus || 'UNKNOWN'} tokenRemoved=${removed} message="${safeMessage || 'none'}"`
+      );
+    })
+  );
+
+  return {
+    fcmDispatched: true,
+    targetedReceiverCount: cleanReceivers.length,
+    deliveredDeviceCount,
+    invalidTokensRemoved,
+  };
 }
 
 /**
@@ -155,38 +375,6 @@ export async function dispatchSessionFcmMessages({
     };
   }
 
-  // Strictly exclude senderUid so the sender's devices NEVER receive push instructions.
-  const receiverUids = Array.from(
-    new Set(
-      (Array.isArray(session.receiverUids) ? session.receiverUids : [])
-        .map((u) => String(u || '').trim())
-        .filter((u) => u && u !== session.senderUid)
-    )
-  );
-
-  if (receiverUids.length === 0 || typeof getFcmAccessToken !== 'function') {
-    return {
-      fcmDispatched: false,
-      reason: receiverUids.length === 0 ? 'no-receivers' : 'fcm-not-configured',
-      targetedReceiverCount: receiverUids.length,
-      deliveredDeviceCount: 0,
-      invalidTokensRemoved: 0,
-    };
-  }
-
-  let accessToken;
-  try {
-    accessToken = await getFcmAccessToken();
-  } catch {
-    return {
-      fcmDispatched: false,
-      reason: 'fcm-not-configured',
-      targetedReceiverCount: receiverUids.length,
-      deliveredDeviceCount: 0,
-      invalidTokensRemoved: 0,
-    };
-  }
-
   const dataPayload = await buildSessionPushDataPayload({
     type,
     session,
@@ -202,100 +390,74 @@ export async function dispatchSessionFcmMessages({
     )
   );
 
-  const deviceLists = await Promise.all(
-    receiverUids.map(async (receiverUid) => {
-      const docs = await db.listDocuments(`users/${receiverUid}/devices`, 50);
-      return docs.map((doc) => ({ receiverUid, doc }));
-    })
-  );
+  return sendDataPayloadToReceivers({
+    db,
+    projectId,
+    getFcmAccessToken,
+    fetchImpl,
+    receiverUids: session.receiverUids,
+    excludeUid: session.senderUid,
+    type,
+    entityId: session.sessionId,
+    dataPayload,
+    androidConfigBuilder: () => ({
+      priority: 'HIGH',
+      ttl: `${type === 'SESSION_STOP' ? 60 : remainingSec}s`,
+      collapse_key: `${session.sessionId}_${type}`,
+    }),
+  });
+}
 
-  const seenTokens = new Set();
-  const targetEntries = [];
-  for (const list of deviceLists) {
-    for (const entry of list) {
-      const tokenOwnerUid = String(
-        entry.doc.data?.uid || entry.receiverUid || ''
-      ).trim();
-      const fcmToken = String(entry.doc.data?.fcmToken || '').trim();
-      if (
-        !fcmToken ||
-        tokenOwnerUid !== entry.receiverUid ||
-        tokenOwnerUid === session.senderUid ||
-        seenTokens.has(fcmToken)
-      ) {
-        continue;
-      }
-      seenTokens.add(fcmToken);
-      targetEntries.push(entry);
-    }
-  }
-
-  if (targetEntries.length === 0) {
+/**
+ * Dispatches authenticated FCM HTTP v1 friend-request notification data messages
+ * to all registered devices of the receiver (NEVER to the sender).
+ */
+export async function dispatchFriendRequestFcmMessage({
+  db,
+  projectId,
+  getFcmAccessToken,
+  fetchImpl = globalThis.fetch,
+  friendRequest,
+  showSenderName = true,
+  nowMs = Date.now(),
+}) {
+  if (
+    !projectId ||
+    !friendRequest?.pairId ||
+    !friendRequest?.senderUid ||
+    !friendRequest?.receiverUid ||
+    friendRequest.senderUid === friendRequest.receiverUid ||
+    friendRequest.status !== 'pending'
+  ) {
     return {
       fcmDispatched: false,
-      reason: 'no-registered-devices',
-      targetedReceiverCount: receiverUids.length,
+      reason: 'invalid-friend-request',
+      targetedReceiverCount: 0,
       deliveredDeviceCount: 0,
       invalidTokensRemoved: 0,
     };
   }
 
-  const fcmUrl = `${FCM_SEND_BASE}/${encodeURIComponent(projectId)}/messages:send`;
-  let deliveredDeviceCount = 0;
-  let invalidTokensRemoved = 0;
+  const dataPayload = await buildFriendRequestPushDataPayload({
+    friendRequest,
+    showSenderName,
+    nowMs,
+  });
 
-  await Promise.all(
-    targetEntries.map(async ({ receiverUid, doc }) => {
-      const fcmToken = String(doc.data.fcmToken).trim();
-      const fcmBody = {
-        message: {
-          token: fcmToken,
-          data: dataPayload,
-          android: {
-            priority: 'HIGH',
-            ttl: `${type === 'SESSION_STOP' ? 60 : remainingSec}s`,
-            collapse_key: `${session.sessionId}_${type}`,
-          },
-        },
-      };
-
-      const res = await fetchImpl(fcmUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(fcmBody),
-      });
-
-      if (res.ok) {
-        deliveredDeviceCount += 1;
-        return;
-      }
-
-      let errBody = null;
-      try {
-        errBody = await res.json();
-      } catch {
-        errBody = null;
-      }
-      if (isInvalidOrUnregisteredTokenError(res.status, errBody)) {
-        const removed = await removeInvalidDeviceRecord({
-          db,
-          receiverUid,
-          deviceDoc: doc,
-        });
-        if (removed) {
-          invalidTokensRemoved += 1;
-        }
-      }
-    })
-  );
-
-  return {
-    fcmDispatched: true,
-    targetedReceiverCount: receiverUids.length,
-    deliveredDeviceCount,
-    invalidTokensRemoved,
-  };
+  return sendDataPayloadToReceivers({
+    db,
+    projectId,
+    getFcmAccessToken,
+    fetchImpl,
+    receiverUids: [friendRequest.receiverUid],
+    excludeUid: friendRequest.senderUid,
+    type: 'FRIEND_REQUEST',
+    entityId: friendRequest.pairId,
+    dataPayload,
+    androidConfigBuilder: () => ({
+      priority: 'HIGH',
+      ttl: '86400s',
+      collapse_key: `fr_${friendRequest.pairId}`,
+    }),
+  });
 }

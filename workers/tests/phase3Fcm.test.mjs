@@ -764,3 +764,344 @@ test('FirestoreRestClient captures safe HTTP 400, 403, and 429 diagnostics witho
     console.error = origConsoleError;
   }
 });
+
+test('Phase 3 FCM reliability: logs sanitized FCM HTTP & Google error codes without exposing secrets, and supports verified offline-signout cleanup', async () => {
+  const loggedLines = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => {
+    loggedLines.push(args.map(String).join(' '));
+  };
+
+  try {
+    const secretAccessToken = 'ya29.super_secret_oauth_token_value_should_never_log';
+    const rawFcmToken = 'fcm_live_device_token_secret_1234567890abcdefghijklmnopqrstuvwxyz';
+    const h = await createHarness((payload) => {
+      if (payload.message.token === rawFcmToken) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              status: 'PERMISSION_DENIED',
+              message: `Permission denied for token ${rawFcmToken} with email admin@jode-1806.iam.gserviceaccount.com`,
+              details: [{ errorCode: 'THIRD_PARTY_AUTH_ERROR' }],
+            },
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ name: 'projects/jode-1806/messages/ok' }), {
+        status: 200,
+      });
+    });
+
+    h.sim.seedDoc('users/uid-alice', { uid: 'uid-alice', displayName: 'Alice' });
+    h.sim.seedDoc('users/uid-bob', { uid: 'uid-bob', displayName: 'Bob' });
+    h.sim.addFriendship('uid-alice', 'uid-bob');
+    const aliceTok = await h.tok('uid-alice');
+    const bobTok = await h.tok('uid-bob');
+
+    // Bob registers on shared_phone_1
+    const bobReg = await h.api(
+      'POST',
+      '/v1/devices/register',
+      { Authorization: `Bearer ${bobTok}` },
+      { deviceId: 'shared_phone_1', fcmToken: rawFcmToken }
+    );
+    assert.equal(bobReg.status, 200);
+    const bobDeviceSecret = bobReg.json.device.deviceAuthSecret;
+    assert.ok(typeof bobDeviceSecret === 'string' && bobDeviceSecret.length >= 32);
+
+    // 1. Direct sanitized FCM error log verification (never leaks OAuth token, FCM token, or email)
+    const dispatchRes = await dispatchSessionFcmMessages({
+      db: {
+        listDocuments: async () => [
+          {
+            id: 'shared_phone_1',
+            data: {
+              deviceId: 'shared_phone_1',
+              uid: 'uid-bob',
+              fcmToken: rawFcmToken,
+              tokenHash: 'fake_hash',
+            },
+          },
+        ],
+      },
+      projectId: PROJECT_ID,
+      getFcmAccessToken: async () => secretAccessToken,
+      fetchImpl: h.sim.fetchImpl,
+      session: {
+        sessionId: 'sess_log_check_1',
+        senderUid: 'uid-alice',
+        receiverUids: ['uid-bob'],
+        status: 'waiting',
+        createdAt: new Date(BASE_NOW_MS).toISOString(),
+        updatedAt: new Date(BASE_NOW_MS).toISOString(),
+      },
+      type: 'SESSION_START',
+      nowMs: BASE_NOW_MS + 1000,
+    });
+    assert.equal(dispatchRes.fcmDispatched, true);
+    assert.equal(dispatchRes.deliveredDeviceCount, 0);
+
+    // OAuth failure is also logged with safe code only
+    const oauthErrDispatch = await dispatchSessionFcmMessages({
+      db: { listDocuments: async () => [] },
+      projectId: PROJECT_ID,
+      getFcmAccessToken: async () => {
+        const e = new Error('private_key invalid');
+        e.code = 'oauth-exchange-failed';
+        throw e;
+      },
+      fetchImpl: h.sim.fetchImpl,
+      session: {
+        sessionId: 'sess_log_oauth_1',
+        senderUid: 'uid-alice',
+        receiverUids: ['uid-bob'],
+        status: 'waiting',
+        createdAt: new Date(BASE_NOW_MS).toISOString(),
+      },
+      type: 'SESSION_START',
+      nowMs: BASE_NOW_MS + 1000,
+    });
+    assert.equal(oauthErrDispatch.reason, 'fcm-not-configured');
+
+    const logsText = loggedLines.join('\n');
+    assert.ok(
+      logsText.includes(
+        'delivery_failed type=SESSION_START sessionId=sess_log_check_1 http=403 fcmCode=THIRD_PARTY_AUTH_ERROR googleStatus=PERMISSION_DENIED'
+      )
+    );
+    assert.ok(
+      logsText.includes(
+        'oauth_token_failed type=SESSION_START sessionId=sess_log_oauth_1 code=oauth-exchange-failed'
+      )
+    );
+    assert.equal(logsText.includes(rawFcmToken), false);
+    assert.equal(logsText.includes(secretAccessToken), false);
+    assert.equal(logsText.includes('admin@jode-1806.iam.gserviceaccount.com'), false);
+
+    // 2. Account switch security: without Bob's device secret or logout, Alice gets 403 token-ownership-conflict
+    const unauthorizedHijack = await h.api(
+      'POST',
+      '/v1/devices/register',
+      { Authorization: `Bearer ${aliceTok}` },
+      { deviceId: 'shared_phone_1', fcmToken: rawFcmToken }
+    );
+    assert.equal(unauthorizedHijack.status, 403);
+    assert.equal(unauthorizedHijack.json.error.code, 'token-ownership-conflict');
+
+    // Wrong secret or mismatched deviceId cannot release Bob's device
+    const wrongSecretDelete = await h.api(
+      'DELETE',
+      '/v1/devices/shared_phone_1',
+      {
+        'X-JoDe-Uid': 'uid-bob',
+        'X-JoDe-Device-Id': 'shared_phone_1',
+        'X-JoDe-Device-Secret': '0'.repeat(64),
+      }
+    );
+    assert.equal(wrongSecretDelete.status, 401);
+
+    const mismatchedIdDelete = await h.api(
+      'DELETE',
+      '/v1/devices/other_phone_2',
+      {
+        'X-JoDe-Uid': 'uid-bob',
+        'X-JoDe-Device-Id': 'shared_phone_1',
+        'X-JoDe-Device-Secret': bobDeviceSecret,
+      }
+    );
+    assert.equal(mismatchedIdDelete.status, 403);
+
+    // Replaying offline sign-out release with Bob's verified per-device secret frees the token claim cleanly
+    const deviceAuthDelete = await h.api(
+      'DELETE',
+      '/v1/devices/shared_phone_1',
+      {
+        'X-JoDe-Uid': 'uid-bob',
+        'X-JoDe-Device-Id': 'shared_phone_1',
+        'X-JoDe-Device-Secret': bobDeviceSecret,
+      }
+    );
+    assert.equal(deviceAuthDelete.status, 200);
+    assert.equal(deviceAuthDelete.json.removed, true);
+
+    // Now Alice can register the same physical phone's FCM token without permanent conflict
+    const aliceRegAfterRelease = await h.api(
+      'POST',
+      '/v1/devices/register',
+      { Authorization: `Bearer ${aliceTok}` },
+      { deviceId: 'shared_phone_1', fcmToken: rawFcmToken }
+    );
+    assert.equal(aliceRegAfterRelease.status, 200);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test('Friend Request FCM: validates auth/receiver, prevents duplicates, excludes sender, targets multi-device receivers, respects privacy, and cleans dead tokens', async () => {
+  const deadToken = 'fcm_fr_dead_token_0000000000000000000000000';
+  const h = await createHarness((payload) => {
+    if (payload.message.token === deadToken) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 404,
+            status: 'NOT_FOUND',
+            message: 'Requested entity was not found.',
+            details: [{ errorCode: 'UNREGISTERED' }],
+          },
+        }),
+        { status: 404 }
+      );
+    }
+    return new Response(JSON.stringify({ name: 'projects/jode-1806/messages/fr_1' }), {
+      status: 200,
+    });
+  });
+
+  h.sim.seedDoc('users/uid-alice', {
+    uid: 'uid-alice',
+    joDeId: 'alice_1',
+    displayName: 'Alice',
+  });
+  h.sim.seedDoc('users/uid-bob', {
+    uid: 'uid-bob',
+    joDeId: 'bob_2',
+    displayName: 'Bob',
+  });
+  h.sim.seedDoc('joDeIds/alice_1', {
+    uid: 'uid-alice',
+    joDeId: 'alice_1',
+    displayName: 'Alice',
+  });
+  h.sim.seedDoc('joDeIds/bob_2', {
+    uid: 'uid-bob',
+    joDeId: 'bob_2',
+    displayName: 'Bob',
+  });
+
+  const aliceTok = await h.tok('uid-alice');
+  const bobTok = await h.tok('uid-bob');
+
+  // Register 1 device for Alice (sender) and 3 devices for Bob (2 live + 1 dead)
+  await h.api(
+    'POST',
+    '/v1/devices/register',
+    { Authorization: `Bearer ${aliceTok}` },
+    { deviceId: 'alice_dev_1', fcmToken: 'fcm_fr_alice_dev_1_abcdefghijklmnop' }
+  );
+  await h.api(
+    'POST',
+    '/v1/devices/register',
+    { Authorization: `Bearer ${bobTok}` },
+    { deviceId: 'bob_dev_1', fcmToken: 'fcm_fr_bob_dev_1_abcdefghijklmnopq' }
+  );
+  await h.api(
+    'POST',
+    '/v1/devices/register',
+    { Authorization: `Bearer ${bobTok}` },
+    { deviceId: 'bob_dev_2', fcmToken: 'fcm_fr_bob_dev_2_abcdefghijklmnopq' }
+  );
+  await h.api(
+    'POST',
+    '/v1/devices/register',
+    { Authorization: `Bearer ${bobTok}` },
+    { deviceId: 'bob_dev_dead', fcmToken: deadToken }
+  );
+
+  // 1. Unauthenticated rejected
+  const unauthRes = await h.api('POST', '/v1/friend-requests', {}, { targetUid: 'uid-bob' });
+  assert.equal(unauthRes.status, 401);
+
+  // 2. Sender spoofing rejected
+  const spoofRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { senderUid: 'uid-bob', targetUid: 'uid-bob' }
+  );
+  assert.equal(spoofRes.status, 403);
+  assert.equal(spoofRes.json.error.code, 'sender-spoof-rejected');
+
+  // 3. Self request & nonexistent receiver rejected cleanly without dispatching FCM
+  const selfRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { targetUid: 'uid-alice' }
+  );
+  assert.equal(selfRes.status, 400);
+  const missingUserRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { targetUid: 'uid-nobody' }
+  );
+  assert.equal(missingUserRes.status, 404);
+  assert.equal(h.sim.fcmRequests.length, 0);
+
+  // 4. Valid friend request Alice -> Bob creates Firestore doc + dispatches to Bob's 3 devices (2 live + 1 pruned), never Alice
+  const okRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { targetUid: 'uid-bob', targetJoDeId: 'bob_2' }
+  );
+  assert.equal(okRes.status, 201);
+  assert.equal(okRes.json.pairId, 'uid-alice_uid-bob');
+  assert.equal(okRes.json.status, 'pending');
+  assert.equal(okRes.json.delivery.fcmDispatched, true);
+  assert.equal(okRes.json.delivery.deliveredDeviceCount, 2);
+  assert.equal(okRes.json.delivery.invalidTokensRemoved, 1);
+
+  // Dead Bob device removed; live Bob devices remain; Alice never targeted
+  assert.equal(h.sim.dbDocs.has('users/uid-bob/devices/bob_dev_dead'), false);
+  assert.equal(h.sim.dbDocs.has('users/uid-bob/devices/bob_dev_1'), true);
+  assert.equal(h.sim.dbDocs.has('users/uid-bob/devices/bob_dev_2'), true);
+  assert.equal(
+    h.sim.fcmRequests.some((r) => r.message.token === 'fcm_fr_alice_dev_1_abcdefghijklmnop'),
+    false
+  );
+  const frPush = h.sim.fcmRequests[0].message;
+  assert.equal(frPush.data.type, 'FRIEND_REQUEST');
+  assert.equal(frPush.data.requestId, 'uid-alice_uid-bob');
+  assert.equal(frPush.data.senderIdentityVisible, 'true');
+  assert.equal(frPush.data.senderDisplayName, 'Alice');
+  assert.equal(frPush.data.senderUid, undefined);
+  assert.equal(frPush.data.receiverUid, undefined);
+  assert.equal(frPush.data.senderUidHash.length, 64);
+
+  // 5. Duplicate request is rejected with 409 and sends ZERO duplicate FCM notifications
+  const prevFcmCount = h.sim.fcmRequests.length;
+  const dupRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { targetUid: 'uid-bob', targetJoDeId: 'bob_2' }
+  );
+  assert.equal(dupRes.status, 409);
+  assert.equal(dupRes.json.error.code, 'duplicate-pending');
+  assert.equal(h.sim.fcmRequests.length, prevFcmCount);
+
+  // 6. Privacy setting (`previewEnabled: false`) hides senderDisplayName in FCM payload on re-request after decline
+  h.sim.seedDoc('friendRequests/uid-alice_uid-bob', {
+    ...h.sim.dbDocs.get('friendRequests/uid-alice_uid-bob').data,
+    status: 'declined',
+  });
+  h.sim.seedDoc('userPreferences/uid-bob', {
+    uid: 'uid-bob',
+    previewEnabled: false,
+  });
+  h.advanceMs(2000);
+  const privateRes = await h.api(
+    'POST',
+    '/v1/friend-requests',
+    { Authorization: `Bearer ${aliceTok}` },
+    { targetUid: 'uid-bob', targetJoDeId: 'bob_2' }
+  );
+  assert.equal(privateRes.status, 201);
+  const lastFrPush = h.sim.fcmRequests[h.sim.fcmRequests.length - 1].message;
+  assert.equal(lastFrPush.data.senderIdentityVisible, 'false');
+  assert.equal(lastFrPush.data.senderDisplayName, '');
+});

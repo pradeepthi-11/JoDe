@@ -23,6 +23,7 @@ import {
   updateRemoteSessionRhythm,
   verifySessionForReceiver,
 } from './services/sessionApiService.js';
+import { createFriendRequestViaWorker } from './services/friendApiService.js';
 import { ApiError } from './utils/errors.js';
 import { jsonResponse, readOptionalJsonBody } from './utils/http.js';
 
@@ -190,6 +191,59 @@ export function createWorkerHandler({
           }
         }
 
+        // Device-authenticated sign-out cleanup so offline sign-outs can still release stale
+        // fcmTokenClaims/{tokenHash} later even after another account signs in.
+        const deviceDeletePreAuthMatch = path.match(/^\/v1\/devices\/([^/]+)$/);
+        if (method === 'DELETE' && deviceDeletePreAuthMatch) {
+          const targetDeviceId = decodeURIComponent(deviceDeletePreAuthMatch[1]);
+          const requestedUid = url.searchParams.get('uid');
+          const db = buildDbClient({
+            env,
+            fetchImpl,
+            nowMs: currentNowMs,
+            firestoreClientFactory,
+          });
+
+          let callerUid = null;
+          if (request.headers.get('Authorization')) {
+            const authResult = await requireFirebaseAuth(request, env, {
+              fetchImpl,
+              nowMs: currentNowMs,
+              jwksUrl,
+              clockSkewSeconds,
+            });
+            if (!authResult.ok) {
+              return authResult.response;
+            }
+            callerUid = authResult.auth.uid;
+          } else {
+            const verifiedDev = await verifyDeviceCredentials({
+              db,
+              uid: request.headers.get('X-JoDe-Uid'),
+              deviceId: request.headers.get('X-JoDe-Device-Id'),
+              deviceSecret: request.headers.get('X-JoDe-Device-Secret'),
+            });
+            if (verifiedDev.deviceId !== targetDeviceId) {
+              return jsonResponse(403, {
+                ok: false,
+                error: {
+                  code: 'forbidden-device-access',
+                  message: 'Not authorized to remove another device.',
+                },
+              });
+            }
+            callerUid = verifiedDev.uid;
+          }
+
+          const result = await unregisterDeviceToken({
+            db,
+            callerUid,
+            deviceId: targetDeviceId,
+            requestedUid,
+          });
+          return jsonResponse(200, result);
+        }
+
         // All /v1/* endpoints require verified Firebase ID token authentication
         if (!path.startsWith('/v1/')) {
           return jsonResponse(404, {
@@ -296,16 +350,23 @@ export function createWorkerHandler({
           return jsonResponse(200, result);
         }
 
-        const deleteDeviceMatch = path.match(/^\/v1\/devices\/([^/]+)$/);
-        if (method === 'DELETE' && deleteDeviceMatch) {
-          const requestedUid = url.searchParams.get('uid');
-          const result = await unregisterDeviceToken({
+        // Friend request route (creates Firestore record + dispatches receiver FCM push)
+        if (method === 'POST' && path === '/v1/friend-requests') {
+          const bodyResult = await readOptionalJsonBody(request);
+          if (!bodyResult.ok) {
+            return jsonResponse(400, {
+              ok: false,
+              error: { code: 'invalid-body', message: bodyResult.error },
+            });
+          }
+          const result = await createFriendRequestViaWorker({
             db,
             callerUid,
-            deviceId: decodeURIComponent(deleteDeviceMatch[1]),
-            requestedUid,
+            body: bodyResult.data,
+            nowMs: currentNowMs,
+            fcm: fcmContext,
           });
-          return jsonResponse(200, result);
+          return jsonResponse(201, result);
         }
 
         // Remote Continuous Wave session routes (A, B, C, D)
