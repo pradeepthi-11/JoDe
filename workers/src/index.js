@@ -27,6 +27,13 @@ import { createFriendRequestViaWorker } from './services/friendApiService.js';
 import { ApiError } from './utils/errors.js';
 import { jsonResponse, readOptionalJsonBody } from './utils/http.js';
 
+function nowMonotonicMs() {
+  return typeof performance !== 'undefined' &&
+    typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function handleRouteError(error) {
   if (
     error instanceof ApiError ||
@@ -98,6 +105,8 @@ export function createWorkerHandler({
         const method = request.method.toUpperCase();
         const projectId = env?.FIREBASE_PROJECT_ID || null;
         const currentNowMs = typeof nowMs === 'function' ? nowMs() : nowMs;
+        const reqReceivedUtcMs = Date.now();
+        const reqStartMonoMs = nowMonotonicMs();
 
         // Public liveness check (zero secrets, zero private user/device data)
         if (method === 'GET' && (path === '/health' || path === '/')) {
@@ -140,6 +149,7 @@ export function createWorkerHandler({
           });
 
           let callerUid = null;
+          const devAuthStartMono = nowMonotonicMs();
           if (request.headers.get('Authorization')) {
             const authResult = await requireFirebaseAuth(request, env, {
               fetchImpl,
@@ -160,6 +170,10 @@ export function createWorkerHandler({
             });
             callerUid = verifiedDev.uid;
           }
+          const devAuthMs = Math.max(
+            0,
+            Math.round(nowMonotonicMs() - devAuthStartMono)
+          );
 
           if (action === 'verify-device' && method === 'GET') {
             const result = await verifySessionForReceiver({
@@ -167,6 +181,11 @@ export function createWorkerHandler({
               callerUid,
               sessionId,
               nowMs: currentNowMs,
+              timingContext: {
+                requestReceivedUtcMs: reqReceivedUtcMs,
+                requestStartMonoMs: reqStartMonoMs,
+                authMs: devAuthMs,
+              },
             });
             return jsonResponse(200, result);
           }
@@ -255,12 +274,17 @@ export function createWorkerHandler({
           });
         }
 
+        const authStartMono = nowMonotonicMs();
         const authResult = await requireFirebaseAuth(request, env, {
           fetchImpl,
           nowMs: currentNowMs,
           jwksUrl,
           clockSkewSeconds,
         });
+        const authMs = Math.max(
+          0,
+          Math.round(nowMonotonicMs() - authStartMono)
+        );
         if (!authResult.ok) {
           return authResult.response;
         }
@@ -384,6 +408,11 @@ export function createWorkerHandler({
             body: bodyResult.data,
             nowMs: currentNowMs,
             fcm: fcmContext,
+            timingContext: {
+              requestReceivedUtcMs: reqReceivedUtcMs,
+              requestStartMonoMs: reqStartMonoMs,
+              authMs,
+            },
           });
           return jsonResponse(201, result);
         }
@@ -397,6 +426,11 @@ export function createWorkerHandler({
             callerUid,
             sessionId: decodeURIComponent(sessionVerifyMatch[1]),
             nowMs: currentNowMs,
+            timingContext: {
+              requestReceivedUtcMs: reqReceivedUtcMs,
+              requestStartMonoMs: reqStartMonoMs,
+              authMs,
+            },
           });
           return jsonResponse(200, result);
         }

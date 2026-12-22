@@ -1105,3 +1105,77 @@ test('Friend Request FCM: validates auth/receiver, prevents duplicates, excludes
   assert.equal(lastFrPush.data.senderIdentityVisible, 'false');
   assert.equal(lastFrPush.data.senderDisplayName, '');
 });
+
+test('Phase 3 Diagnostics: session creation & device verification report monotonic stage timings without altering behavior', async () => {
+  const h = await createHarness(() =>
+    new Response(JSON.stringify({ name: 'projects/jode-1806/messages/diag_1' }), {
+      status: 200,
+    })
+  );
+
+  h.sim.addFriendship('uid-alice', 'uid-bob');
+  h.sim.seedDoc('users/uid-alice', {
+    uid: 'uid-alice',
+    displayName: 'Alice',
+    joDeId: 'alice_1',
+  });
+
+  const aliceTok = await h.tok('uid-alice');
+  const bobTok = await h.tok('uid-bob');
+
+  const regRes = await h.api(
+    'POST',
+    '/v1/devices/register',
+    { Authorization: `Bearer ${bobTok}` },
+    { deviceId: 'bob_dev_1', fcmToken: 'fcm_diag_bob_token_12345678901234567890' }
+  );
+  assert.equal(regRes.status, 200);
+  const bobSecret = regRes.json.device.deviceAuthSecret;
+
+  const createRes = await h.api(
+    'POST',
+    '/v1/sessions',
+    { Authorization: `Bearer ${aliceTok}` },
+    { receiverUids: ['uid-bob'], rhythmId: 'pulse' }
+  );
+  assert.equal(createRes.status, 201);
+  assert.equal(createRes.json.ok, true);
+  assert.ok(createRes.json.diagnostics);
+  assert.equal(createRes.json.diagnostics.sessionId, createRes.json.session.sessionId);
+  assert.equal(typeof createRes.json.diagnostics.requestReceivedUtcMs, 'number');
+  assert.equal(typeof createRes.json.diagnostics.fcmDispatchedUtcMs, 'number');
+  assert.equal(typeof createRes.json.diagnostics.workerResponseUtcMs, 'number');
+
+  const d = createRes.json.diagnostics.durationsMs;
+  for (const key of [
+    'authMs',
+    'prechecksMs',
+    'lockReadMs',
+    'firestoreCommitMs',
+    'fcmOauthMs',
+    'fcmLookupMs',
+    'fcmSendMs',
+    'workerTotalMs',
+  ]) {
+    assert.equal(typeof d[key], 'number', `Expected numeric ${key}`);
+    assert.ok(d[key] >= 0, `Expected non-negative ${key}`);
+  }
+
+  const startPush = h.sim.fcmRequests[0].message;
+  assert.ok(Number(startPush.data.workerDispatchedAtMs) > 0);
+
+  const verifyRes = await h.api(
+    'GET',
+    `/v1/sessions/${encodeURIComponent(createRes.json.session.sessionId)}/verify-device`,
+    {
+      'X-JoDe-Uid': 'uid-bob',
+      'X-JoDe-Device-Id': 'bob_dev_1',
+      'X-JoDe-Device-Secret': bobSecret,
+    }
+  );
+  assert.equal(verifyRes.status, 200);
+  assert.equal(verifyRes.json.verified, true);
+  assert.equal(typeof verifyRes.json.diagnostics?.durationsMs?.authMs, 'number');
+  assert.equal(typeof verifyRes.json.diagnostics?.durationsMs?.verifyDbMs, 'number');
+  assert.equal(typeof verifyRes.json.diagnostics?.durationsMs?.workerTotalMs, 'number');
+});

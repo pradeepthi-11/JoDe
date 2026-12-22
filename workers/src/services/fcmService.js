@@ -7,6 +7,13 @@ import { sha256Hex } from './deviceTokenService.js';
 
 export const FCM_SEND_BASE = 'https://fcm.googleapis.com/v1/projects';
 
+function nowMonotonicMs() {
+  return typeof performance !== 'undefined' &&
+    typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function computeVersionString(session, nowMs) {
   const updatedMs = Date.parse(String(session?.updatedAt || ''));
   if (Number.isFinite(updatedMs) && updatedMs > 0) {
@@ -88,6 +95,8 @@ export async function buildSessionPushDataPayload({
       .trim()
       .slice(0, MAX_CUSTOM_MESSAGE_LENGTH) || 'You received a touch!';
 
+  const workerDispatchedAtMs = Date.now();
+
   return {
     type,
     sessionId: String(session.sessionId),
@@ -102,6 +111,7 @@ export async function buildSessionPushDataPayload({
     stoppedByRole: session.stoppedByRole ? String(session.stoppedByRole) : '',
     createdAtMs: String(createdMs),
     expiresAtMs: String(expiresAtMs),
+    workerDispatchedAtMs: String(workerDispatchedAtMs),
     dispatchId: `${session.sessionId}:${type}:${version}`,
   };
 }
@@ -196,13 +206,21 @@ async function sendDataPayloadToReceivers({
       targetedReceiverCount: cleanReceivers.length,
       deliveredDeviceCount: 0,
       invalidTokensRemoved: 0,
+      timings: {
+        fcmOauthMs: 0,
+        fcmLookupMs: 0,
+        fcmSendMs: 0,
+        fcmDispatchedUtcMs: null,
+      },
     };
   }
 
   let accessToken;
+  const oauthStartMono = nowMonotonicMs();
   try {
     accessToken = await getFcmAccessToken();
   } catch (err) {
+    const oauthElapsedMs = Math.max(0, Math.round(nowMonotonicMs() - oauthStartMono));
     const errCode = String(err?.code || err?.name || 'oauth-failed')
       .replace(/[^a-zA-Z0-9_-]/g, '')
       .slice(0, 48);
@@ -215,15 +233,24 @@ async function sendDataPayloadToReceivers({
       targetedReceiverCount: cleanReceivers.length,
       deliveredDeviceCount: 0,
       invalidTokensRemoved: 0,
+      timings: {
+        fcmOauthMs: oauthElapsedMs,
+        fcmLookupMs: 0,
+        fcmSendMs: 0,
+        fcmDispatchedUtcMs: null,
+      },
     };
   }
+  const fcmOauthMs = Math.max(0, Math.round(nowMonotonicMs() - oauthStartMono));
 
+  const lookupStartMono = nowMonotonicMs();
   const deviceLists = await Promise.all(
     cleanReceivers.map(async (receiverUid) => {
       const docs = await db.listDocuments(`users/${receiverUid}/devices`, 50);
       return docs.map((doc) => ({ receiverUid, doc }));
     })
   );
+  const fcmLookupMs = Math.max(0, Math.round(nowMonotonicMs() - lookupStartMono));
 
   const seenTokens = new Set();
   const targetEntries = [];
@@ -253,12 +280,20 @@ async function sendDataPayloadToReceivers({
       targetedReceiverCount: cleanReceivers.length,
       deliveredDeviceCount: 0,
       invalidTokensRemoved: 0,
+      timings: {
+        fcmOauthMs,
+        fcmLookupMs,
+        fcmSendMs: 0,
+        fcmDispatchedUtcMs: null,
+      },
     };
   }
 
   const fcmUrl = `${FCM_SEND_BASE}/${encodeURIComponent(projectId)}/messages:send`;
   let deliveredDeviceCount = 0;
   let invalidTokensRemoved = 0;
+  const fcmDispatchedUtcMs = Date.now();
+  const fcmSendStartMono = nowMonotonicMs();
 
   await Promise.all(
     targetEntries.map(async ({ receiverUid, doc }) => {
@@ -330,11 +365,19 @@ async function sendDataPayloadToReceivers({
     })
   );
 
+  const fcmSendMs = Math.max(0, Math.round(nowMonotonicMs() - fcmSendStartMono));
+
   return {
     fcmDispatched: true,
     targetedReceiverCount: cleanReceivers.length,
     deliveredDeviceCount,
     invalidTokensRemoved,
+    timings: {
+      fcmOauthMs,
+      fcmLookupMs,
+      fcmSendMs,
+      fcmDispatchedUtcMs,
+    },
   };
 }
 

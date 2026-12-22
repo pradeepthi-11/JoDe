@@ -13,6 +13,13 @@ import { ApiError } from '../utils/errors.js';
 import { sha256Hex } from './deviceTokenService.js';
 import { dispatchSessionFcmMessages } from './fcmService.js';
 
+function nowMonotonicMs() {
+  return typeof performance !== 'undefined' &&
+    typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function randomSessionSuffix() {
   const bytes = new Uint8Array(4);
   crypto.getRandomValues(bytes);
@@ -106,7 +113,18 @@ export async function createRemoteSession({
   body = {},
   nowMs = Date.now(),
   fcm = null,
+  timingContext = null,
 }) {
+  const fnStartMono =
+    typeof timingContext?.requestStartMonoMs === 'number'
+      ? timingContext.requestStartMonoMs
+      : nowMonotonicMs();
+  const requestReceivedUtcMs =
+    typeof timingContext?.requestReceivedUtcMs === 'number'
+      ? timingContext.requestReceivedUtcMs
+      : Date.now();
+  const authMs =
+    typeof timingContext?.authMs === 'number' ? timingContext.authMs : null;
   const claimedSender = body.senderUid ?? body.uid ?? body.userId;
   if (claimedSender !== undefined && String(claimedSender) !== callerUid) {
     throw new ApiError(
@@ -159,6 +177,7 @@ export async function createRemoteSession({
   );
   const senderProfilePath = `users/${callerUid}`;
 
+  const prechecksStartMono = nowMonotonicMs();
   const [docMap, participantSessions] = await Promise.all([
     db.batchGetDocuments([
       senderProfilePath,
@@ -177,6 +196,10 @@ export async function createRemoteSession({
       limit: 25,
     }),
   ]);
+  const prechecksMs = Math.max(
+    0,
+    Math.round(nowMonotonicMs() - prechecksStartMono)
+  );
 
   for (let i = 0; i < receiverUids.length; i += 1) {
     const receiverUid = receiverUids[i];
@@ -228,9 +251,12 @@ export async function createRemoteSession({
   const maxLockAttempts = 3; // 1 initial + up to 2 bounded retries for genuine lock/version conflicts
   let sessionId = null;
   let payload = null;
+  let lockReadMs = 0;
+  let firestoreCommitMs = 0;
 
   for (let attempt = 1; attempt <= maxLockAttempts; attempt += 1) {
     // 2. Read per-sender lock immediately before atomic commit
+    const lockReadStartMono = nowMonotonicMs();
     const lockDoc = await db.getDocument(lockPath);
     let lockedExpiredSessionDoc = null;
 
@@ -239,6 +265,7 @@ export async function createRemoteSession({
       const lockedSession = isValidSessionId(lockedSessionId)
         ? await db.getDocument(`touchSessions/${lockedSessionId}`)
         : null;
+      lockReadMs += Math.max(0, Math.round(nowMonotonicMs() - lockReadStartMono));
 
       if (lockedSession?.exists && lockedSession.data) {
         const lockedData = lockedSession.data;
@@ -260,6 +287,8 @@ export async function createRemoteSession({
         }
       }
       // Otherwise lock points to a deleted, ended, or expired session -> reclaimable atomically
+    } else {
+      lockReadMs += Math.max(0, Math.round(nowMonotonicMs() - lockReadStartMono));
     }
 
     sessionId = `sess_${callerUid.slice(0, 8)}_${nowMs}_${randomSessionSuffix()}`;
@@ -318,10 +347,19 @@ export async function createRemoteSession({
       );
     }
 
+    const commitStartMono = nowMonotonicMs();
     try {
       await db.commit(writes);
+      firestoreCommitMs += Math.max(
+        0,
+        Math.round(nowMonotonicMs() - commitStartMono)
+      );
       break;
     } catch (err) {
+      firestoreCommitMs += Math.max(
+        0,
+        Math.round(nowMonotonicMs() - commitStartMono)
+      );
       if (err?.code === 'firestore-conflict') {
         if (attempt < maxLockAttempts) {
           continue;
@@ -366,10 +404,45 @@ export async function createRemoteSession({
     };
   }
 
+  const workerTotalMs = Math.max(0, Math.round(nowMonotonicMs() - fnStartMono));
+  const workerResponseUtcMs = Date.now();
+  const fcmTimings = delivery.timings || {};
+  const diagnostics = {
+    sessionId,
+    requestReceivedUtcMs,
+    fcmDispatchedUtcMs:
+      typeof fcmTimings.fcmDispatchedUtcMs === 'number'
+        ? fcmTimings.fcmDispatchedUtcMs
+        : null,
+    workerResponseUtcMs,
+    fcmApiAcceptedCount: delivery.deliveredDeviceCount || 0,
+    targetedReceiverCount: delivery.targetedReceiverCount || 0,
+    durationsMs: {
+      authMs,
+      prechecksMs,
+      lockReadMs,
+      firestoreCommitMs,
+      fcmOauthMs:
+        typeof fcmTimings.fcmOauthMs === 'number' ? fcmTimings.fcmOauthMs : null,
+      fcmLookupMs:
+        typeof fcmTimings.fcmLookupMs === 'number'
+          ? fcmTimings.fcmLookupMs
+          : null,
+      fcmSendMs:
+        typeof fcmTimings.fcmSendMs === 'number' ? fcmTimings.fcmSendMs : null,
+      workerTotalMs,
+    },
+  };
+
+  console.info(
+    `[DIAG] session_create sessionId=${sessionId} authMs=${authMs ?? 'Not measurable'} prechecksMs=${prechecksMs} lockReadMs=${lockReadMs} firestoreCommitMs=${firestoreCommitMs} fcmOauthMs=${diagnostics.durationsMs.fcmOauthMs ?? 'na'} fcmLookupMs=${diagnostics.durationsMs.fcmLookupMs ?? 'na'} fcmSendMs=${diagnostics.durationsMs.fcmSendMs ?? 'na'} workerTotalMs=${workerTotalMs} targeted=${diagnostics.targetedReceiverCount} fcmAccepted=${diagnostics.fcmApiAcceptedCount}`
+  );
+
   return {
     ok: true,
     session: createdSession,
     delivery,
+    diagnostics,
   };
 }
 
@@ -728,16 +801,30 @@ export async function verifySessionForReceiver({
   callerUid,
   sessionId,
   nowMs = Date.now(),
+  timingContext = null,
 }) {
+  const fnStartMono =
+    typeof timingContext?.requestStartMonoMs === 'number'
+      ? timingContext.requestStartMonoMs
+      : nowMonotonicMs();
+  const requestReceivedUtcMs =
+    typeof timingContext?.requestReceivedUtcMs === 'number'
+      ? timingContext.requestReceivedUtcMs
+      : Date.now();
+  const authMs =
+    typeof timingContext?.authMs === 'number' ? timingContext.authMs : null;
+
   const cleanId = String(sessionId || '').trim();
   if (!isValidSessionId(cleanId)) {
     throw new ApiError('Invalid session ID format.', 'invalid-session-id', 400);
   }
 
+  const dbStartMono = nowMonotonicMs();
   const docs = await db.batchGetDocuments([
     `touchSessions/${cleanId}`,
     `userPreferences/${callerUid}`,
   ]);
+  const verifyDbMs = Math.max(0, Math.round(nowMonotonicMs() - dbStartMono));
 
   const sessionDoc = docs.get(`touchSessions/${cleanId}`);
   if (!sessionDoc?.exists || !sessionDoc.data) {
@@ -783,6 +870,13 @@ export async function verifySessionForReceiver({
   const senderIdentityVisible = Boolean(session.senderIdentityVisible);
   const senderUidHash = await sha256Hex(session.senderUid);
 
+  const workerTotalMs = Math.max(0, Math.round(nowMonotonicMs() - fnStartMono));
+  const workerResponseUtcMs = Date.now();
+
+  console.info(
+    `[DIAG] session_verify sessionId=${cleanId} authMs=${authMs ?? 'Not measurable'} verifyDbMs=${verifyDbMs} workerTotalMs=${workerTotalMs}`
+  );
+
   return {
     ok: true,
     verified: true,
@@ -801,6 +895,16 @@ export async function verifySessionForReceiver({
       createdAtMs,
       expiresAtMs,
       remainingMs,
+    },
+    diagnostics: {
+      sessionId: cleanId,
+      requestReceivedUtcMs,
+      workerResponseUtcMs,
+      durationsMs: {
+        authMs,
+        verifyDbMs,
+        workerTotalMs,
+      },
     },
   };
 }
