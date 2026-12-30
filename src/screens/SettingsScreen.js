@@ -30,7 +30,7 @@ export function SettingsScreen({
   onOpenNotifications,
   onSignOut,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -162,10 +162,10 @@ export function SettingsScreen({
               style={[styles.rowSub, { color: theme.textSecondary }]}
               numberOfLines={1}
             >
-              {notificationPrefs.soundEnabled ? 'Sound on' : 'Silent'} •{' '}
-              {notificationPrefs.previewEnabled
-                ? 'Preview visible'
-                : 'Preview hidden'}
+              {notificationPrefs.vibrationEnabled !== false
+                ? 'Remote vibration on'
+                : 'Remote vibration off'}{' '}
+              • Android channels & preview
             </Text>
           </View>
           <ChevronRightIcon color={theme.textMuted} size={15} />

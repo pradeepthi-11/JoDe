@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Switch,
   Text,
@@ -11,14 +13,26 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { INTENSITY_OPTIONS } from '../constants/hapticsConfig';
 import { RADII, SPACING, THEMES } from '../constants/themes';
-import { triggerSelectionTick } from '../services/vibrationService';
-import { IrritateWaveIcon } from '../components/AppIcons';
+import {
+  triggerSelectionTick,
+  triggerTapFeedback,
+} from '../services/vibrationService';
+import {
+  areNotificationPrefsEqual,
+  DEFAULT_NOTIFICATION_PREFS,
+  normalizeNotificationPrefs,
+} from '../utils/notificationChannelRules';
+import { BackChevronIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
-import { ScreenHeader } from '../components/ScreenHeader';
+import {
+  JoDeSymbol,
+  JoDeWordmark,
+  JODE_BRAND_CYAN,
+} from '../components/JoDeWordmark';
 
 const MAX_LEN = 80;
-const DEFAULT_MESSAGE = 'You received a touch!';
 
 const LOCK_SCREEN_MODES = [
   { id: 'public', label: 'Show Content' },
@@ -29,28 +43,117 @@ const LOCK_SCREEN_MODES = [
 export function NotificationCustomizationScreen({
   themeId,
   notificationPrefs,
-  onUpdatePrefs,
+  onSavePrefs,
   onBack,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
-  const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
+  const isCompactWidth = width < 360;
+  const horizontalPad = isCompactWidth ? SPACING.md : SPACING.lg;
+  const topInset =
+    Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 6 : 48;
 
+  const [draftPrefs, setDraftPrefs] = useState(() =>
+    normalizeNotificationPrefs(notificationPrefs)
+  );
   const [previewSenderVisible, setPreviewSenderVisible] = useState(true);
+  const [messageFocused, setMessageFocused] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
+  const [localTestNotice, setLocalTestNotice] = useState('');
+  const [saving, setSaving] = useState(false);
 
-  const messageText = notificationPrefs.customMessage;
-  const effectiveBody = notificationPrefs.previewEnabled
-    ? messageText.trim() || DEFAULT_MESSAGE
-    : 'Notification preview hidden';
+  // Sync draft when persisted prefs load initially while clean
+  useEffect(() => {
+    setDraftPrefs((prev) =>
+      areNotificationPrefsEqual(prev, notificationPrefs)
+        ? normalizeNotificationPrefs(notificationPrefs)
+        : prev
+    );
+  }, [notificationPrefs]);
 
-  const handleSavePreview = () => {
-    triggerSelectionTick();
-    if (!messageText.trim()) {
-      onUpdatePrefs({ customMessage: DEFAULT_MESSAGE });
-    }
-    setSavedNotice('Updated locally (sync awaits Firebase)');
+  const hasUnsavedChanges = !areNotificationPrefsEqual(
+    draftPrefs,
+    notificationPrefs
+  );
+
+  const updateDraft = (patch) => {
+    setSavedNotice('');
+    setDraftPrefs((prev) => ({ ...prev, ...patch }));
   };
+
+  const handleSave = async () => {
+    if (saving) return;
+    triggerSelectionTick();
+    setSaving(true);
+    try {
+      const clean = normalizeNotificationPrefs(draftPrefs);
+      setDraftPrefs(clean);
+      if (typeof onSavePrefs === 'function') {
+        await onSavePrefs(clean);
+      }
+      setSavedNotice('Preferences saved on this device.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDone = async () => {
+    if (hasUnsavedChanges) {
+      await handleSave();
+    }
+    onBack();
+  };
+
+  const handleReset = () => {
+    triggerSelectionTick();
+    Alert.alert(
+      'Reset notification settings?',
+      'Restore default custom message, preview visibility, and remote vibration settings?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Reset to Defaults',
+          style: 'destructive',
+          onPress: () => {
+            setDraftPrefs({ ...DEFAULT_NOTIFICATION_PREFS });
+            setSavedNotice('Defaults staged — tap Save Changes to apply.');
+          },
+        },
+      ]
+    );
+  };
+
+  const handleBackPress = () => {
+    if (!hasUnsavedChanges) {
+      onBack();
+      return;
+    }
+    Alert.alert(
+      'Unsaved changes',
+      'Save your notification customization changes before leaving?',
+      [
+        { text: 'Discard', style: 'destructive', onPress: onBack },
+        { text: 'Save & Exit', onPress: handleDone },
+        { text: 'Keep Editing', style: 'cancel' },
+      ]
+    );
+  };
+
+  const handleLocalVibrationTest = async () => {
+    const res = await triggerTapFeedback({
+      patternOption: { kind: 'duration', durationMs: 260 },
+      intensityOption: INTENSITY_OPTIONS[1],
+    });
+    setLocalTestNotice(
+      res.ok
+        ? 'Local test vibration triggered on this phone only.'
+        : res.message || 'Unable to trigger vibration.'
+    );
+  };
+
+  const effectiveBody = draftPrefs.previewEnabled
+    ? draftPrefs.customMessage.trim() || DEFAULT_NOTIFICATION_PREFS.customMessage
+    : 'Notification preview hidden';
 
   return (
     <AtmosphericBackground theme={theme}>
@@ -58,12 +161,64 @@ export function NotificationCustomizationScreen({
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <ScreenHeader
-          title="Notifications"
-          subtitle="Message & receiver display"
-          onBack={onBack}
-          theme={theme}
-        />
+        <View
+          style={[
+            styles.header,
+            {
+              paddingTop: topInset,
+              paddingHorizontal: horizontalPad,
+              borderBottomColor: theme.border,
+            },
+          ]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
+            onPress={handleBackPress}
+            style={({ pressed }) => [
+              styles.backBtn,
+              {
+                backgroundColor: pressed ? theme.accentSoft : theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+            <BackChevronIcon color={theme.textPrimary} size={17} />
+          </Pressable>
+
+          <View style={styles.headerTitles}>
+            <Text
+              style={[styles.headerTitle, { color: theme.textPrimary }]}
+              numberOfLines={1}
+            >
+              Message Customization
+            </Text>
+            <Text
+              style={[styles.headerSubtitle, { color: theme.textSecondary }]}
+              numberOfLines={1}
+            >
+              Message, privacy &amp; remote vibration
+            </Text>
+          </View>
+
+          {hasUnsavedChanges ? (
+            <View
+              style={[
+                styles.headerUnsavedPill,
+                { backgroundColor: theme.accentSoft },
+              ]}
+            >
+              <View
+                style={[styles.headerUnsavedDot, { backgroundColor: theme.accent }]}
+              />
+              <Text
+                style={[styles.headerUnsavedText, { color: theme.textPrimary }]}
+              >
+                Unsaved
+              </Text>
+            </View>
+          ) : null}
+        </View>
 
         <ScrollView
           contentContainerStyle={[
@@ -73,86 +228,74 @@ export function NotificationCustomizationScreen({
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.labelRow}>
+          {hasUnsavedChanges ? (
+            <View
+              style={[
+                styles.unsavedStrip,
+                {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.border,
+                },
+              ]}
+            >
+              <View
+                style={[styles.unsavedDot, { backgroundColor: theme.accent }]}
+              />
+              <Text style={[styles.unsavedText, { color: theme.textPrimary }]}>
+                Unsaved changes — tap Save Changes or Done to keep them.
+              </Text>
+            </View>
+          ) : savedNotice ? (
+            <Text style={[styles.statusNoticeText, { color: theme.primary }]}>
+              {savedNotice}
+            </Text>
+          ) : null}
+
+          {/* CUSTOM MESSAGE */}
+          <View style={styles.sectionHeaderRow}>
             <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
               CUSTOM MESSAGE
             </Text>
             <Text style={[styles.charCount, { color: theme.textMuted }]}>
-              {messageText.length}/{MAX_LEN}
+              {draftPrefs.customMessage.length}/{MAX_LEN}
             </Text>
           </View>
 
           <TextInput
-            value={messageText}
-            onChangeText={(text) => {
-              setSavedNotice('');
-              onUpdatePrefs({ customMessage: text.slice(0, MAX_LEN) });
-            }}
-            placeholder={DEFAULT_MESSAGE}
+            value={draftPrefs.customMessage}
+            onChangeText={(text) =>
+              updateDraft({ customMessage: text.slice(0, MAX_LEN) })
+            }
+            onFocus={() => setMessageFocused(true)}
+            onBlur={() => setMessageFocused(false)}
+            placeholder={DEFAULT_NOTIFICATION_PREFS.customMessage}
             placeholderTextColor={theme.textMuted}
             maxLength={MAX_LEN}
+            returnKeyType="done"
             style={[
               styles.textInput,
               {
                 color: theme.textPrimary,
                 backgroundColor: theme.surface,
-                borderColor: theme.borderStrong,
+                borderColor: messageFocused ? theme.primary : theme.border,
               },
             ]}
           />
 
-          <View style={styles.buttonRow}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                triggerSelectionTick();
-                onUpdatePrefs({ customMessage: DEFAULT_MESSAGE });
-                setSavedNotice('Reset to default');
-              }}
-              style={[
-                styles.resetBtn,
-                { borderColor: theme.borderStrong, backgroundColor: theme.surface },
-              ]}
-            >
-              <Text style={[styles.resetBtnText, { color: theme.textSecondary }]}>
-                Reset
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              onPress={handleSavePreview}
-              style={({ pressed }) => [
-                styles.saveBtn,
-                {
-                  backgroundColor: pressed ? theme.primaryPressed : theme.primary,
-                },
-              ]}
-            >
-              <Text style={[styles.saveBtnText, { color: theme.textOnPrimary }]}>
-                Apply Message
-              </Text>
-            </Pressable>
-          </View>
-
-          {savedNotice ? (
-            <Text style={[styles.savedNote, { color: theme.primary }]}>
-              {savedNotice}
-            </Text>
-          ) : null}
-
-          <View style={styles.previewHeader}>
+          {/* ANDROID-STYLE NOTIFICATION PREVIEW */}
+          <View style={[styles.sectionHeaderRow, styles.sectionGap]}>
             <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
               NOTIFICATION PREVIEW
             </Text>
             <Pressable
               accessibilityRole="button"
+              hitSlop={8}
               onPress={() => {
                 triggerSelectionTick();
                 setPreviewSenderVisible((v) => !v);
               }}
             >
-              <Text style={[styles.toggleLink, { color: theme.primary }]}>
+              <Text style={[styles.linkAction, { color: theme.primary }]}>
                 {previewSenderVisible ? 'Hide sender' : 'Show sender'}
               </Text>
             </Pressable>
@@ -160,99 +303,177 @@ export function NotificationCustomizationScreen({
 
           <View
             style={[
-              styles.previewBox,
+              styles.androidPreviewCard,
               {
                 backgroundColor: theme.surface,
                 borderColor: theme.border,
               },
             ]}
           >
-            <View style={styles.previewTop}>
-              <IrritateWaveIcon
-                color={theme.primary}
-                accentColor={theme.accent}
-                size={16}
+            <View style={styles.androidPreviewMetaRow}>
+              <JoDeSymbol size={16} />
+              <JoDeWordmark
+                color={JODE_BRAND_CYAN}
+                size={12}
               />
-              <Text style={[styles.previewTitle, { color: theme.textPrimary }]}>
-                {previewSenderVisible
-                  ? 'JoDe • Friend Name'
-                  : 'JoDe • Private Touch'}
+              <Text style={[styles.androidMetaDot, { color: theme.textMuted }]}>
+                ·
               </Text>
-              <Text style={[styles.soundLabel, { color: theme.textMuted }]}>
-                {notificationPrefs.soundEnabled ? 'Sound' : 'Silent'}
+              <Text style={[styles.androidMetaTime, { color: theme.textMuted }]}>
+                now
               </Text>
+              <View style={styles.flex} />
+              <View
+                style={[
+                  styles.androidStatusBadge,
+                  {
+                    backgroundColor: draftPrefs.vibrationEnabled
+                      ? theme.primarySoft
+                      : theme.surfaceMuted,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.androidStatusPillText,
+                    {
+                      color: draftPrefs.vibrationEnabled
+                        ? theme.primary
+                        : theme.textMuted,
+                    },
+                  ]}
+                >
+                  {draftPrefs.vibrationEnabled ? 'Vibration on' : 'Silent'}
+                </Text>
+              </View>
             </View>
-            <Text style={[styles.previewBody, { color: theme.textSecondary }]}>
+
+            <Text
+              style={[styles.androidPreviewTitle, { color: theme.textPrimary }]}
+              numberOfLines={1}
+            >
+              {previewSenderVisible ? 'Friend Name' : 'Private Touch'}
+            </Text>
+            <Text
+              style={[styles.androidPreviewBody, { color: theme.textSecondary }]}
+              numberOfLines={2}
+            >
               {effectiveBody}
             </Text>
           </View>
 
-          <Text
-            style={[
-              styles.sectionLabel,
-              { color: theme.textMuted, marginTop: SPACING.xl, marginBottom: 6 },
-            ]}
-          >
-            RECEIVER PREFERENCES
-          </Text>
-
-          <View style={[styles.group, { borderTopColor: theme.border }]}>
-            {[
-              {
-                key: 'soundEnabled',
-                title: 'Notification Sound',
-                sub: 'Play a subtle chime alongside vibration',
-              },
-              {
-                key: 'previewEnabled',
-                title: 'Show Notification Preview',
-                sub: 'Reveal touch message in the shade',
-              },
-              {
-                key: 'vibrationEnabled',
-                title: 'Vibration on Receive',
-                sub: 'Follows Android system vibration controls',
-              },
-            ].map((item) => (
-              <View
-                key={item.key}
-                style={[styles.switchRow, { borderBottomColor: theme.border }]}
-              >
-                <View style={styles.switchText}>
-                  <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
-                    {item.title}
-                  </Text>
-                  <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
-                    {item.sub}
-                  </Text>
-                </View>
-                <Switch
-                  value={notificationPrefs[item.key]}
-                  onValueChange={(val) => {
-                    triggerSelectionTick();
-                    onUpdatePrefs({ [item.key]: val });
-                  }}
-                  trackColor={{
-                    false: theme.borderStrong,
-                    true: theme.secondary,
-                  }}
-                  thumbColor={theme.surfaceSolid}
-                />
-              </View>
-            ))}
+          {/* REMOTE VIBRATION SETTINGS */}
+          <View style={[styles.sectionHeaderRow, styles.sectionGap]}>
+            <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
+              REMOTE VIBRATION
+            </Text>
           </View>
 
-          <Text
+          <View
             style={[
-              styles.sectionLabel,
-              { color: theme.textMuted, marginTop: SPACING.lg, marginBottom: 8 },
+              styles.surfaceCard,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
             ]}
           >
-            LOCK-SCREEN VISIBILITY
-          </Text>
-          <View style={styles.lockBar}>
+            <View style={styles.settingRow}>
+              <View style={styles.settingTextWrap}>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                  Remote Touch Vibration
+                </Text>
+                <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                  {draftPrefs.vibrationEnabled
+                    ? 'Active up to 120s per incoming wave (independent of OS alerts).'
+                    : 'Off — incoming touches appear without vibrating.'}
+                </Text>
+              </View>
+              <Switch
+                value={draftPrefs.vibrationEnabled}
+                onValueChange={(val) => {
+                  triggerSelectionTick();
+                  updateDraft({ vibrationEnabled: val });
+                }}
+                trackColor={{
+                  false: theme.borderStrong,
+                  true: theme.secondary,
+                }}
+                thumbColor={theme.surfaceSolid}
+              />
+            </View>
+
+            <View
+              style={[styles.insetDivider, { backgroundColor: theme.border }]}
+            />
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingTextWrap}>
+                <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                  Show Message Preview
+                </Text>
+                <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                  Show your custom note inside incoming touch notifications.
+                </Text>
+              </View>
+              <Switch
+                value={draftPrefs.previewEnabled}
+                onValueChange={(val) => {
+                  triggerSelectionTick();
+                  updateDraft({ previewEnabled: val });
+                }}
+                trackColor={{
+                  false: theme.borderStrong,
+                  true: theme.secondary,
+                }}
+                thumbColor={theme.surfaceSolid}
+              />
+            </View>
+          </View>
+
+          <View style={styles.testRow}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={handleLocalVibrationTest}
+              style={({ pressed }) => [
+                styles.localTestBtn,
+                {
+                  borderColor: theme.borderStrong,
+                  backgroundColor: pressed ? theme.primarySoft : theme.surface,
+                },
+              ]}
+            >
+              <Text style={[styles.localTestText, { color: theme.primary }]}>
+                Test device vibration
+              </Text>
+            </Pressable>
+            {localTestNotice ? (
+              <Text
+                style={[styles.localTestFeedback, { color: theme.textSecondary }]}
+              >
+                {localTestNotice}
+              </Text>
+            ) : null}
+          </View>
+
+          {/* LOCK-SCREEN CONTENT */}
+          <View style={[styles.sectionHeaderRow, styles.sectionGap]}>
+            <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
+              LOCK-SCREEN CONTENT
+            </Text>
+          </View>
+
+          <View
+            style={[
+              styles.segmentedTrack,
+              {
+                backgroundColor: theme.surfaceMuted,
+                borderColor: theme.border,
+              },
+            ]}
+          >
             {LOCK_SCREEN_MODES.map((item) => {
-              const active = notificationPrefs.lockScreenVisibility === item.id;
+              const active = draftPrefs.lockScreenVisibility === item.id;
               return (
                 <Pressable
                   key={item.id}
@@ -260,26 +481,29 @@ export function NotificationCustomizationScreen({
                   accessibilityState={{ selected: active }}
                   onPress={() => {
                     triggerSelectionTick();
-                    onUpdatePrefs({ lockScreenVisibility: item.id });
+                    updateDraft({ lockScreenVisibility: item.id });
                   }}
                   style={[
-                    styles.lockTab,
-                    {
-                      backgroundColor: active
-                        ? theme.primary
-                        : theme.surface,
-                      borderColor: active ? theme.primary : theme.border,
-                    },
+                    styles.segmentedTab,
+                    active
+                      ? [
+                          styles.segmentedTabActive,
+                          { backgroundColor: theme.primary },
+                        ]
+                      : null,
                   ]}
                 >
                   <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
                     style={[
-                      styles.lockTabText,
+                      styles.segmentedTabText,
                       {
+                        fontSize: isCompactWidth ? 11 : 12,
                         color: active
                           ? theme.textOnPrimary
                           : theme.textSecondary,
-                        fontWeight: active ? '700' : '500',
+                        fontWeight: active ? '600' : '500',
                       },
                     ]}
                   >
@@ -289,149 +513,349 @@ export function NotificationCustomizationScreen({
               );
             })}
           </View>
+
+          {/* SAVE ACTIONS */}
+          <View style={styles.actionsContainer}>
+            <View style={styles.primaryActionsRow}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={handleSave}
+                style={({ pressed }) => [
+                  styles.savePrimaryBtn,
+                  {
+                    backgroundColor: pressed
+                      ? theme.primaryPressed
+                      : theme.primary,
+                    opacity: saving ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.savePrimaryText,
+                    { color: theme.textOnPrimary },
+                  ]}
+                >
+                  {saving ? 'Saving...' : 'Save Changes'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleDone}
+                style={({ pressed }) => [
+                  styles.doneSecondaryBtn,
+                  {
+                    borderColor: theme.borderStrong,
+                    backgroundColor: pressed
+                      ? theme.surfaceTinted
+                      : theme.surface,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.doneSecondaryText,
+                    { color: theme.textPrimary },
+                  ]}
+                >
+                  Done
+                </Text>
+              </Pressable>
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={handleReset}
+              style={({ pressed }) => [
+                styles.resetLinkBtn,
+                { opacity: pressed ? 0.65 : 1 },
+              ]}
+            >
+              <Text style={[styles.resetLinkText, { color: theme.textMuted }]}>
+                Reset to defaults
+              </Text>
+            </Pressable>
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </AtmosphericBackground>
   );
 }
 
+const CARD_RADIUS = 14;
+const CONTROL_RADIUS = 12;
+
 const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  content: {
-    paddingTop: SPACING.lg,
-    paddingBottom: 36,
-  },
-  labelRow: {
+  header: {
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 8,
-  },
-  sectionLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1,
-  },
-  charCount: {
-    fontSize: 11,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-  },
-  textInput: {
-    minHeight: 50,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: RADII.md,
-    borderWidth: 1,
-    fontSize: 15,
-  },
-  buttonRow: {
-    marginTop: 10,
-    flexDirection: 'row',
     gap: 10,
   },
-  resetBtn: {
-    minHeight: 44,
-    paddingHorizontal: 18,
-    borderRadius: 999,
+  backBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  resetBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  saveBtn: {
+  headerTitles: {
     flex: 1,
-    minHeight: 44,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
-  saveBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
+  headerTitle: {
+    fontSize: 19,
+    fontWeight: '600',
+    letterSpacing: -0.3,
   },
-  savedNote: {
-    marginTop: 8,
+  headerSubtitle: {
     fontSize: 12,
+    fontWeight: '400',
+    marginTop: 1,
+  },
+  headerUnsavedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+  },
+  headerUnsavedDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  headerUnsavedText: {
+    fontSize: 11,
     fontWeight: '600',
   },
-  previewHeader: {
-    marginTop: SPACING.xl,
-    marginBottom: 8,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+  content: {
+    paddingTop: SPACING.md,
+    paddingBottom: 34,
   },
-  toggleLink: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  previewBox: {
-    padding: 14,
-    borderRadius: RADII.md,
+  unsavedStrip: {
+    marginBottom: 14,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
     borderWidth: 1,
-  },
-  previewTop: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  previewTitle: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '700',
+  unsavedDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
-  soundLabel: {
+  unsavedText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  statusNoticeText: {
+    marginBottom: 12,
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 7,
+  },
+  sectionGap: {
+    marginTop: 18,
+  },
+  sectionLabel: {
     fontSize: 11,
     fontWeight: '600',
+    letterSpacing: 0.7,
   },
-  previewBody: {
-    marginTop: 8,
+  charCount: {
+    fontSize: 11,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+  },
+  linkAction: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  textInput: {
+    minHeight: 44,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: CONTROL_RADIUS,
+    borderWidth: 1,
     fontSize: 14,
   },
-  group: {
-    borderTopWidth: 1,
+  androidPreviewCard: {
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: CARD_RADIUS,
+    borderWidth: 1,
   },
-  switchRow: {
-    minHeight: 60,
+  androidPreviewMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  androidAppBadge: {
+    width: 19,
+    height: 19,
+    borderRadius: 9.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  androidAppLabel: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  androidMetaDot: {
+    fontSize: 11,
+  },
+  androidMetaTime: {
+    fontSize: 11,
+  },
+  androidStatusBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADII.pill,
+  },
+  androidStatusPillText: {
+    fontSize: 10.5,
+    fontWeight: '500',
+  },
+  androidPreviewTitle: {
+    marginTop: 5,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  androidPreviewBody: {
+    marginTop: 2,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  surfaceCard: {
+    borderRadius: CARD_RADIUS,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  settingRow: {
+    minHeight: 54,
+    paddingHorizontal: 14,
     paddingVertical: 11,
-    paddingHorizontal: 2,
-    borderBottomWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
   },
-  switchText: {
+  insetDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 14,
+  },
+  settingTextWrap: {
     flex: 1,
   },
   rowTitle: {
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   rowSub: {
     marginTop: 2,
     fontSize: 12,
+    lineHeight: 16,
   },
-  lockBar: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+  testRow: {
+    marginTop: 8,
+    gap: 5,
   },
-  lockTab: {
-    minHeight: 42,
-    paddingHorizontal: 14,
-    borderRadius: 999,
+  localTestBtn: {
+    alignSelf: 'flex-start',
+    minHeight: 34,
+    paddingHorizontal: 12,
+    borderRadius: RADII.pill,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  lockTabText: {
-    fontSize: 13,
+  localTestText: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  localTestFeedback: {
+    fontSize: 11.5,
+  },
+  segmentedTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: CONTROL_RADIUS,
+    borderWidth: 1,
+    gap: 3,
+  },
+  segmentedTab: {
+    flex: 1,
+    minHeight: 36,
+    paddingHorizontal: 6,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  segmentedTabActive: {
+    elevation: 1,
+  },
+  segmentedTabText: {
+    textAlign: 'center',
+  },
+  actionsContainer: {
+    marginTop: 18,
+    gap: 6,
+  },
+  primaryActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  savePrimaryBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: CONTROL_RADIUS,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  savePrimaryText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  doneSecondaryBtn: {
+    minHeight: 44,
+    minWidth: 92,
+    borderRadius: CONTROL_RADIUS,
+    borderWidth: 1,
+    paddingHorizontal: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  doneSecondaryText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  resetLinkBtn: {
+    alignSelf: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  resetLinkText: {
+    fontSize: 12.5,
+    fontWeight: '500',
   },
 });
