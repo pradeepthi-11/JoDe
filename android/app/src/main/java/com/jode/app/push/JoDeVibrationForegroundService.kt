@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.os.Build
@@ -66,6 +68,15 @@ class JoDeVibrationForegroundService : Service() {
     private var trackedSessionId: String? = null
     private var trackedFirstSeenMonotonicMs: Long? = null
     private var activeStopRunnable: Runnable? = null
+    private var userPresentReceiverRegistered = false
+
+    private val userPresentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                JoDeOverlayController.refreshPresentationFromActiveSession(applicationContext)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -77,7 +88,18 @@ class JoDeVibrationForegroundService : Service() {
         handlerThread = HandlerThread("JoDeVibThread").apply { start() }
         vibHandler = Handler(handlerThread.looper)
         vibrator = resolveVibratorStatic(applicationContext)
-        ensureNotificationChannel(applicationContext)
+        JoDeNotificationChannels.ensureAllChannels(applicationContext)
+        JoDeOverlayController.initApplicationContext(applicationContext)
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                userPresentReceiver,
+                IntentFilter(Intent.ACTION_USER_PRESENT),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            userPresentReceiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -109,8 +131,14 @@ class JoDeVibrationForegroundService : Service() {
 
             ACTION_VERIFY_AND_START,
             ACTION_VERIFY_AND_UPDATE_RHYTHM -> {
+                val serviceOnStartMonoMs = SystemClock.elapsedRealtime()
                 val isNewStart = action == ACTION_VERIFY_AND_START
                 timeoutHandled = false
+                if (isNewStart && sessionId.isNotEmpty()) {
+                    storage.updateReceiverTimingTrace(sessionId) { prev ->
+                        prev.copy(serviceOnStartMonoMs = prev.serviceOnStartMonoMs ?: serviceOnStartMonoMs)
+                    }
+                }
 
                 // Preserve existing active notification details if updating an already-active session
                 val currentActive = storage.getActiveSession()
@@ -232,6 +260,20 @@ class JoDeVibrationForegroundService : Service() {
             storage.recordDiagnostic("SERVICE_DESTROYED", lastSid, "timeout=$timeoutHandled")
             storage.setConfirmedVibrationSessionId(null)
         }
+        if (lastSid.isNotEmpty() && activeInstance === this) {
+            JoDeOverlayController.removeForStop(
+                context = applicationContext,
+                sessionId = lastSid,
+                diagnosticEvent = if (timeoutHandled) "OVERLAY_REMOVED_EXPIRY" else "OVERLAY_REMOVED_STOP",
+            )
+        }
+        if (userPresentReceiverRegistered) {
+            try {
+                unregisterReceiver(userPresentReceiver)
+            } catch (_: Exception) {
+            }
+            userPresentReceiverRegistered = false
+        }
         isDestroyed = true
         isPromotedForeground = false
         isVibratingConfirmed = false
@@ -281,6 +323,10 @@ class JoDeVibrationForegroundService : Service() {
                 return
             }
 
+            val verifyStartMonoMs = SystemClock.elapsedRealtime()
+            storage.updateReceiverTimingTrace(sessionId) { prev ->
+                prev.copy(verifyStartMonoMs = prev.verifyStartMonoMs ?: verifyStartMonoMs)
+            }
             val verifyResult = JoDeBackendClient.verifySession(
                 workerBaseUrl = storage.getWorkerBaseUrl(),
                 sessionId = sessionId,
@@ -288,6 +334,7 @@ class JoDeVibrationForegroundService : Service() {
                 deviceId = storage.getDeviceId(),
                 deviceSecret = storage.getDeviceAuthSecret(),
             )
+            val verifyEndMonoMs = SystemClock.elapsedRealtime()
 
             if (isDestroyed || generation != sessionGeneration.get()) {
                 if (isNewStart && storage.getPendingSession()?.sessionId == sessionId) {
@@ -351,6 +398,15 @@ class JoDeVibrationForegroundService : Service() {
                 }
 
                 is BackendVerifyResult.Verified -> {
+                    storage.updateReceiverTimingTrace(sessionId) { prev ->
+                        prev.copy(
+                            createdAtUtcMs = prev.createdAtUtcMs ?: verifyResult.snapshot.createdAtMs,
+                            verifyEndMonoMs = prev.verifyEndMonoMs ?: verifyEndMonoMs,
+                            verifyHttpRoundTripMs = prev.verifyHttpRoundTripMs ?: verifyResult.verifyRoundTripMs,
+                            verifyWorkerTotalMs = prev.verifyWorkerTotalMs ?: verifyResult.snapshot.verifyWorkerTotalMs,
+                            verifyWorkerDbMs = prev.verifyWorkerDbMs ?: verifyResult.snapshot.verifyDbMs,
+                        )
+                    }
                     val action = JoDeSessionEvaluator.reconcileVerifiedSession(
                         verified = verifyResult.snapshot,
                         localUid = uid,
@@ -464,6 +520,12 @@ class JoDeVibrationForegroundService : Service() {
                 vibratingConfirmed = false,
                 detail = "vibration_disabled",
             )
+            presentOverlayForVerifiedSession(
+                payload = payload,
+                remainingMs = boundedMs,
+                isVibratingConfirmed = false,
+                statusDetail = "vibration_disabled",
+            )
             return
         }
 
@@ -481,6 +543,12 @@ class JoDeVibrationForegroundService : Service() {
                 vibratingConfirmed = false,
                 detail = "no_vibrator",
             )
+            presentOverlayForVerifiedSession(
+                payload = payload,
+                remainingMs = boundedMs,
+                isVibratingConfirmed = false,
+                statusDetail = "no_vibrator",
+            )
             return
         }
 
@@ -489,15 +557,81 @@ class JoDeVibrationForegroundService : Service() {
             rhythmId = payload.rhythmId,
             intensityId = payload.intensityId
         )
+        val vibrationStartedUtcMs = System.currentTimeMillis()
+        val vibrationStartedMonoMs = SystemClock.elapsedRealtime()
         isVibratingConfirmed = true
         storage.setConfirmedVibrationSessionId(payload.sessionId)
         Log.i(TAG, "VIB_STARTED sessionId=${payload.sessionId} rhythm=${payload.rhythmId} intensity=${payload.intensityId} remainingMs=$boundedMs")
         storage.recordDiagnostic("VIB_STARTED", payload.sessionId, "${payload.rhythmId}:${payload.intensityId}:${boundedMs}ms")
+        runCatching {
+            val completedTrace = storage.updateReceiverTimingTrace(payload.sessionId) { prev ->
+                prev.copy(
+                    createdAtUtcMs = prev.createdAtUtcMs ?: payload.createdAtMs,
+                    workerDispatchedAtUtcMs = prev.workerDispatchedAtUtcMs ?: payload.workerDispatchedAtMs,
+                    vibrationStartedUtcMs = prev.vibrationStartedUtcMs ?: vibrationStartedUtcMs,
+                    vibrationStartedMonoMs = prev.vibrationStartedMonoMs ?: vibrationStartedMonoMs,
+                )
+            }
+            if (completedTrace != null) {
+                val summary = JoDeSessionEvaluator.buildReceiverDiagnosticSummary(
+                    trace = completedTrace,
+                    clockOffsetMs = storage.getClockOffsetMs(),
+                )
+                Log.i(TAG, summary)
+                val receiverTotal = JoDeSessionEvaluator.monotonicDurationMs(
+                    completedTrace.fcmReceivedMonoMs,
+                    completedTrace.vibrationStartedMonoMs,
+                )
+                val verifyMs = completedTrace.verifyHttpRoundTripMs
+                    ?: JoDeSessionEvaluator.monotonicDurationMs(
+                        completedTrace.verifyStartMonoMs,
+                        completedTrace.verifyEndMonoMs,
+                    )
+                storage.recordDiagnostic(
+                    "RECEIVER_TIMING",
+                    payload.sessionId,
+                    "recvToVib=${receiverTotal ?: -1}ms,verifyHttp=${verifyMs ?: -1}ms,verifySrv=${completedTrace.verifyWorkerTotalMs ?: -1}ms"
+                )
+            }
+        }
         JoDePushVibrationModule.emitNativeSessionChanged(
             sessionId = payload.sessionId,
             status = "active",
             vibratingConfirmed = true,
             detail = "${payload.rhythmId}:${payload.intensityId}",
+        )
+        presentOverlayForVerifiedSession(
+            payload = payload,
+            remainingMs = boundedMs,
+            isVibratingConfirmed = true,
+            statusDetail = "vibrating",
+        )
+    }
+
+    private fun presentOverlayForVerifiedSession(
+        payload: IncomingPushPayload,
+        remainingMs: Long,
+        isVibratingConfirmed: Boolean,
+        statusDetail: String,
+    ) {
+        val uiData = OverlaySessionUiData(
+            sessionId = payload.sessionId,
+            sessionVersion = payload.sessionVersion,
+            senderDisplayName = payload.senderDisplayName,
+            senderIdentityVisible = payload.senderIdentityVisible,
+            customMessage = payload.customMessage,
+            rhythmId = payload.rhythmId,
+            intensityId = payload.intensityId,
+            previewEnabled = storage.isPreviewEnabled(),
+            isVibratingConfirmed = isVibratingConfirmed,
+            statusDetail = statusDetail,
+            createdAtMs = payload.createdAtMs,
+            expiresAtMs = payload.expiresAtMs,
+        )
+        JoDeOverlayController.presentIncomingSession(
+            context = applicationContext,
+            data = uiData,
+            remainingMs = remainingMs,
         )
     }
 
@@ -624,6 +758,13 @@ class JoDeVibrationForegroundService : Service() {
 
         val closedId = sessionId.ifEmpty { activeSessionId.orEmpty() }
         storage.recordDiagnostic("SVC_TEARDOWN", closedId, "startId=${stopStartId ?: -1}")
+        if (closedId.isNotEmpty()) {
+            JoDeOverlayController.removeForStop(
+                context = applicationContext,
+                sessionId = closedId,
+                diagnosticEvent = if (timeoutHandled) "OVERLAY_REMOVED_EXPIRY" else "OVERLAY_REMOVED_STOP",
+            )
+        }
         if (closedId.isNotEmpty() && storage.getActiveSession()?.sessionId == closedId) {
             storage.setActiveSession(null)
         }
@@ -699,13 +840,16 @@ class JoDeVibrationForegroundService : Service() {
         body: String,
         visibility: Int,
     ): Notification {
+        // Route ongoing Foreground Service status notification to silent `background_service` channel
         return createWaveNotification(
             context = this,
+            channelId = JoDeNotificationChannels.CHANNEL_BACKGROUND_SERVICE,
             sessionId = sessionId,
             title = title,
             body = body,
             visibility = visibility,
             ongoing = true,
+            silent = true,
         )
     }
 
@@ -758,6 +902,10 @@ class JoDeVibrationForegroundService : Service() {
 
             return try {
                 ContextCompat.startForegroundService(context.applicationContext, svcIntent)
+                val reqMonoMs = SystemClock.elapsedRealtime()
+                storage.updateReceiverTimingTrace(sessionId) { prev ->
+                    prev.copy(fgsStartRequestedMonoMs = prev.fgsStartRequestedMonoMs ?: reqMonoMs)
+                }
                 Log.i(TAG, "FG_START_REQUESTED sessionId=$sessionId action=${action.substringAfterLast('.')}")
                 storage.recordDiagnostic("FG_START_REQUESTED", sessionId, action.substringAfterLast('.'))
                 Pair(true, action.substringAfterLast('.'))
@@ -836,7 +984,7 @@ class JoDeVibrationForegroundService : Service() {
             val storage = JoDePushStorage(context)
             if (storage.isSessionEnded(payload.sessionId)) return
 
-            ensureNotificationChannel(context)
+            JoDeNotificationChannels.ensureAllChannels(context)
 
             val title = if (payload.senderIdentityVisible) {
                 "${payload.senderDisplayName} sent a touch"
@@ -854,17 +1002,23 @@ class JoDeVibrationForegroundService : Service() {
                 else -> NotificationCompat.VISIBILITY_PUBLIC
             }
 
+            // Route fallback user alerts to `incoming_touches` so user sound/vibration settings apply
             val notification = createWaveNotification(
                 context = context,
+                channelId = JoDeNotificationChannels.CHANNEL_INCOMING_TOUCHES,
                 sessionId = payload.sessionId,
                 title = title,
                 body = body,
                 visibility = lockVis,
                 ongoing = false,
+                silent = false,
             )
 
             try {
-                NotificationManagerCompat.from(context).notify(FALLBACK_NOTIFICATION_ID, notification)
+                NotificationManagerCompat.from(context).notify(
+                    FALLBACK_NOTIFICATION_ID,
+                    notification
+                )
             } catch (_: SecurityException) {
             } catch (_: Exception) {
             }
@@ -904,35 +1058,50 @@ class JoDeVibrationForegroundService : Service() {
 
         private fun createWaveNotification(
             context: Context,
+            channelId: String,
             sessionId: String,
             title: String,
             body: String,
             visibility: Int,
             ongoing: Boolean,
+            silent: Boolean,
         ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(JoDeNotificationChannels.EXTRA_NAV_TARGET, "touch")
                 if (sessionId.isNotEmpty()) {
                     putExtra(EXTRA_SESSION_ID, sessionId)
                 }
             }
             val openPending = PendingIntent.getActivity(
                 context,
-                0,
+                if (sessionId.isNotEmpty()) ("open:$sessionId").hashCode() else 0,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val builder = NotificationCompat.Builder(context, CHANNEL_ID_WAVE)
+            val builder = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)
-                .setSilent(true)
+                .setSilent(silent)
                 .setOnlyAlertOnce(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(
+                    if (channelId == JoDeNotificationChannels.CHANNEL_INCOMING_TOUCHES) {
+                        NotificationCompat.PRIORITY_HIGH
+                    } else {
+                        NotificationCompat.PRIORITY_LOW
+                    }
+                )
+                .setCategory(
+                    if (channelId == JoDeNotificationChannels.CHANNEL_INCOMING_TOUCHES) {
+                        NotificationCompat.CATEGORY_MESSAGE
+                    } else {
+                        NotificationCompat.CATEGORY_SERVICE
+                    }
+                )
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setVisibility(visibility)
                 .setContentIntent(openPending)
@@ -944,7 +1113,7 @@ class JoDeVibrationForegroundService : Service() {
                 }
                 val stopPending = PendingIntent.getBroadcast(
                     context,
-                    1,
+                    ("stop:$sessionId").hashCode(),
                     stopIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
@@ -955,19 +1124,7 @@ class JoDeVibrationForegroundService : Service() {
         }
 
         private fun ensureNotificationChannel(context: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-            val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID_WAVE,
-                "Incoming Touch Waves",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Active JoDe touch wave alerts and vibration controls"
-                enableVibration(false) // Vibrator is driven directly by JoDe pattern engine
-                setSound(null, null)
-                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-            }
-            mgr.createNotificationChannel(channel)
+            JoDeNotificationChannels.ensureAllChannels(context)
         }
 
         private fun resolveVibratorStatic(context: Context): Vibrator? {

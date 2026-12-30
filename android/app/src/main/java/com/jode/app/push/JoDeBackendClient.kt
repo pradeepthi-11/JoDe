@@ -1,5 +1,6 @@
 package com.jode.app.push
 
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -8,9 +9,19 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 sealed class BackendVerifyResult {
-    data class Verified(val snapshot: VerifiedSessionSnapshot) : BackendVerifyResult()
-    data class DeniedOrEnded(val reason: String, val httpStatus: Int) : BackendVerifyResult()
-    data class NetworkError(val reason: String) : BackendVerifyResult()
+    data class Verified(
+        val snapshot: VerifiedSessionSnapshot,
+        val verifyRoundTripMs: Long? = null,
+    ) : BackendVerifyResult()
+    data class DeniedOrEnded(
+        val reason: String,
+        val httpStatus: Int,
+        val verifyRoundTripMs: Long? = null,
+    ) : BackendVerifyResult()
+    data class NetworkError(
+        val reason: String,
+        val verifyRoundTripMs: Long? = null,
+    ) : BackendVerifyResult()
 }
 
 enum class DeviceStopStatus {
@@ -48,6 +59,7 @@ object JoDeBackendClient {
         }
 
         val cleanBase = workerBaseUrl.trimEnd('/')
+        val verifyStartMono = SystemClock.elapsedRealtime()
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("$cleanBase/v1/sessions/$sessionId/verify-device")
@@ -66,19 +78,25 @@ object JoDeBackendClient {
             val bodyText = stream?.use {
                 BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
             }.orEmpty()
+            val roundTripMs = kotlin.math.max(0L, SystemClock.elapsedRealtime() - verifyStartMono)
 
             if (code !in 200..299) {
                 return if (code in 400..499) {
-                    BackendVerifyResult.DeniedOrEnded("http-$code", code)
+                    BackendVerifyResult.DeniedOrEnded("http-$code", code, roundTripMs)
                 } else {
-                    BackendVerifyResult.NetworkError("http-$code")
+                    BackendVerifyResult.NetworkError("http-$code", roundTripMs)
                 }
             }
 
             val json = JSONObject(bodyText)
             if (!json.optBoolean("verified", false)) {
-                return BackendVerifyResult.DeniedOrEnded("not-verified", code)
+                return BackendVerifyResult.DeniedOrEnded("not-verified", code, roundTripMs)
             }
+
+            val diag = json.optJSONObject("diagnostics")?.optJSONObject("durationsMs")
+            val verifyAuthMs = if (diag != null && !diag.isNull("authMs")) diag.optLong("authMs") else null
+            val verifyDbMs = if (diag != null && !diag.isNull("verifyDbMs")) diag.optLong("verifyDbMs") else null
+            val verifyWorkerTotalMs = if (diag != null && !diag.isNull("workerTotalMs")) diag.optLong("workerTotalMs") else null
 
             val s = json.getJSONObject("session")
             val snapshot = VerifiedSessionSnapshot(
@@ -94,10 +112,14 @@ object JoDeBackendClient {
                 createdAtMs = s.optLong("createdAtMs", System.currentTimeMillis()),
                 expiresAtMs = s.optLong("expiresAtMs", System.currentTimeMillis() + 120_000L),
                 remainingMs = s.optLong("remainingMs", 0L),
+                verifyAuthMs = verifyAuthMs,
+                verifyDbMs = verifyDbMs,
+                verifyWorkerTotalMs = verifyWorkerTotalMs,
             )
-            BackendVerifyResult.Verified(snapshot)
+            BackendVerifyResult.Verified(snapshot, roundTripMs)
         } catch (e: Exception) {
-            BackendVerifyResult.NetworkError(e.javaClass.simpleName)
+            val roundTripMs = kotlin.math.max(0L, SystemClock.elapsedRealtime() - verifyStartMono)
+            BackendVerifyResult.NetworkError(e.javaClass.simpleName, roundTripMs)
         } finally {
             conn?.disconnect()
         }

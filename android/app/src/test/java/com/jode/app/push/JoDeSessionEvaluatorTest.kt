@@ -598,4 +598,129 @@ class JoDeSessionEvaluatorTest {
             )
         )
     }
+
+    @Test
+    fun friendRequestPush_foregroundSuppression_senderExclusion_andDeduplication() {
+        val aliceHash = JoDeSessionEvaluator.sha256Hex("uid-alice")
+        val rawMap = mapOf(
+            "type" to "FRIEND_REQUEST",
+            "requestId" to "uid-alice_uid-bob",
+            "pairId" to "uid-alice_uid-bob",
+            "requestVersion" to "1765900001000",
+            "senderUidHash" to aliceHash,
+            "senderIdentityVisible" to "true",
+            "senderDisplayName" to "Alice",
+            "dispatchId" to "uid-alice_uid-bob:FRIEND_REQUEST:1765900001000",
+        )
+        val parsed = JoDeSessionEvaluator.parseFriendRequestPushData(rawMap)
+        assertNotNull(parsed)
+
+        // Malformed rejected
+        assertNull(JoDeSessionEvaluator.parseFriendRequestPushData(rawMap - "senderUidHash"))
+        assertNull(JoDeSessionEvaluator.parseFriendRequestPushData(rawMap + ("requestId" to "../bad")))
+
+        // Unauthenticated rejected
+        val unauth = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = parsed!!,
+            localUid = null,
+            isAppInForeground = false,
+        )
+        assertTrue(unauth is FriendRequestPushDecision.Ignore)
+        assertEquals("not-authenticated", (unauth as FriendRequestPushDecision.Ignore).reason)
+
+        // Sender excluded
+        val senderSelf = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = parsed,
+            localUid = "uid-alice",
+            isAppInForeground = false,
+        )
+        assertTrue(senderSelf is FriendRequestPushDecision.Ignore)
+        assertEquals("sender-excluded", (senderSelf as FriendRequestPushDecision.Ignore).reason)
+
+        // Foreground app suppresses duplicate OS notification
+        val fgSuppressed = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = parsed,
+            localUid = "uid-bob",
+            isAppInForeground = true,
+        )
+        assertTrue(fgSuppressed is FriendRequestPushDecision.Ignore)
+        assertEquals("foreground-suppressed", (fgSuppressed as FriendRequestPushDecision.Ignore).reason)
+
+        // Backgrounded / closed app triggers ShowNotification
+        val bgShow = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = parsed,
+            localUid = "uid-bob",
+            isAppInForeground = false,
+        )
+        assertTrue(bgShow is FriendRequestPushDecision.ShowNotification)
+
+        // Duplicate dispatchId or older/equal version suppressed
+        val dupDispatch = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = parsed,
+            localUid = "uid-bob",
+            isAppInForeground = false,
+            lastNotifiedVersion = 1765900001000L,
+            lastDispatchId = parsed.dispatchId,
+        )
+        assertTrue(dupDispatch is FriendRequestPushDecision.Ignore)
+        assertEquals("duplicate-friend-request", (dupDispatch as FriendRequestPushDecision.Ignore).reason)
+    }
+
+    @Test
+    fun receiverTimingDiagnostics_parseDispatchTimestamp_computeMonotonicSpans_andMarkMissingAsNotMeasurable() {
+        val withDispatchMap = basePayloadMap().toMutableMap()
+        withDispatchMap["workerDispatchedAtMs"] = (baseNowMs - 800L).toString()
+        val parsed = JoDeSessionEvaluator.parsePushData(withDispatchMap)
+        assertNotNull(parsed)
+        assertEquals(baseNowMs - 800L, parsed!!.workerDispatchedAtMs)
+
+        // Backward compatibility when workerDispatchedAtMs is absent
+        val parsedWithout = JoDeSessionEvaluator.parsePushData(basePayloadMap())
+        assertNotNull(parsedWithout)
+        assertNull(parsedWithout!!.workerDispatchedAtMs)
+
+        val trace = ReceiverTimingTrace(
+            sessionId = "sess_diag_rx_1",
+            createdAtUtcMs = baseNowMs - 1_200L,
+            workerDispatchedAtUtcMs = baseNowMs - 800L,
+            fcmReceivedUtcMs = baseNowMs,
+            fcmReceivedMonoMs = 10_000L,
+            evalCompletedMonoMs = 10_008L,
+            fgsStartRequestedMonoMs = 10_020L,
+            serviceOnStartMonoMs = 10_095L,
+            verifyStartMonoMs = 10_110L,
+            verifyEndMonoMs = 11_860L,
+            verifyHttpRoundTripMs = 1_750L,
+            verifyWorkerTotalMs = 160L,
+            verifyWorkerDbMs = 90L,
+            vibrationStartedUtcMs = baseNowMs + 1_890L,
+            vibrationStartedMonoMs = 11_890L,
+        )
+        val summary = JoDeSessionEvaluator.buildReceiverDiagnosticSummary(
+            trace = trace,
+            clockOffsetMs = -50L,
+        )
+        assertTrue(summary.contains("Receiver eval duration (FCM recv -> eval done, monotonic): 8 ms"))
+        assertTrue(summary.contains("FGS start request duration (eval -> startForegroundService, monotonic): 12 ms"))
+        assertTrue(summary.contains("Android FGS dispatch delay (startForegroundService -> onStartCommand, monotonic): 75 ms"))
+        assertTrue(summary.contains("Verify HTTP round-trip (/verify-device, monotonic): 1750 ms"))
+        assertTrue(summary.contains("Verify Worker processing (server report): 160 ms"))
+        assertTrue(summary.contains("Native service startup (onStartCommand -> vib start, monotonic): 1795 ms"))
+        assertTrue(summary.contains("Receiver total processing (FCM recv -> vib start, monotonic): 1890 ms"))
+        assertTrue(summary.contains("FCM delivery delay (Worker -> FCM received): 800 ms (raw UTC delta; calibrated=750 ms; subject to clock skew)"))
+        assertTrue(summary.contains("Estimated total sender-to-actual-vibration (UTC delta): 3090 ms (raw UTC delta; calibrated=3040 ms; subject to clock skew)"))
+
+        // Partial trace (e.g., foreground-triggered session without FCM) reports Not measurable cleanly
+        val partialSummary = JoDeSessionEvaluator.buildReceiverDiagnosticSummary(
+            trace = ReceiverTimingTrace(
+                sessionId = "sess_diag_rx_partial",
+                serviceOnStartMonoMs = 20_000L,
+                vibrationStartedMonoMs = 20_500L,
+            )
+        )
+        assertTrue(partialSummary.contains("FCM delivery delay (Worker -> FCM received): Not measurable"))
+        assertTrue(partialSummary.contains("Receiver eval duration (FCM recv -> eval done, monotonic): Not measurable"))
+        assertTrue(partialSummary.contains("Verify HTTP round-trip (/verify-device, monotonic): Not measurable"))
+        assertTrue(partialSummary.contains("Native service startup (onStartCommand -> vib start, monotonic): 500 ms"))
+    }
 }

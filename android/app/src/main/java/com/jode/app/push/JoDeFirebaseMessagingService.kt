@@ -2,9 +2,11 @@ package com.jode.app.push
 
 import android.app.ActivityManager
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -27,11 +29,18 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
+        val fcmReceivedUtcMs = System.currentTimeMillis()
+        val fcmReceivedMonoMs = SystemClock.elapsedRealtime()
         val data = remoteMessage.data
         if (data.isEmpty()) return
 
-        val payload = JoDeSessionEvaluator.parsePushData(data)
         val storage = JoDePushStorage(applicationContext)
+        if (data["type"]?.trim() == "FRIEND_REQUEST") {
+            handleFriendRequestMessage(data, storage)
+            return
+        }
+
+        val payload = JoDeSessionEvaluator.parsePushData(data)
         if (payload == null) {
             Log.w(TAG, "FCM_IGNORED reason=malformed_payload")
             storage.recordDiagnostic("FCM_IGNORED", "", "malformed_payload")
@@ -39,9 +48,11 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
         }
 
         val localUid = storage.getCurrentUid()
-        val nowMs = System.currentTimeMillis() + storage.getClockOffsetMs()
+        val nowMs = fcmReceivedUtcMs + storage.getClockOffsetMs()
+        val decision = JoDeSessionEvaluator.evaluateIncomingPush(payload, localUid, nowMs, storage)
+        val evalCompletedMonoMs = SystemClock.elapsedRealtime()
 
-        when (val decision = JoDeSessionEvaluator.evaluateIncomingPush(payload, localUid, nowMs, storage)) {
+        when (decision) {
             is EvaluatedAction.Ignore -> {
                 Log.i(TAG, "FCM_IGNORED sessionId=${payload.sessionId} type=${payload.type} reason=${decision.reason}")
                 storage.recordDiagnostic("FCM_IGNORED", payload.sessionId, "${payload.type}:${decision.reason}")
@@ -51,6 +62,11 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
             is EvaluatedAction.StopVibration -> {
                 Log.i(TAG, "FCM_STOP sessionId=${decision.sessionId} reason=${decision.reason}")
                 storage.recordDiagnostic("FCM_STOP", decision.sessionId, decision.reason)
+                JoDeOverlayController.removeForStop(
+                    context = applicationContext,
+                    sessionId = decision.sessionId,
+                    diagnosticEvent = "OVERLAY_REMOVED_STOP",
+                )
                 JoDeVibrationForegroundService.stopImmediately(
                     context = applicationContext,
                     sessionId = decision.sessionId,
@@ -60,6 +76,15 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
             }
 
             is EvaluatedAction.VerifyAndStart -> {
+                storage.updateReceiverTimingTrace(payload.sessionId) { prev ->
+                    prev.copy(
+                        createdAtUtcMs = payload.createdAtMs,
+                        workerDispatchedAtUtcMs = payload.workerDispatchedAtMs ?: prev.workerDispatchedAtUtcMs,
+                        fcmReceivedUtcMs = fcmReceivedUtcMs,
+                        fcmReceivedMonoMs = fcmReceivedMonoMs,
+                        evalCompletedMonoMs = evalCompletedMonoMs,
+                    )
+                }
                 Log.i(TAG, "FCM_START sessionId=${payload.sessionId} priority=${remoteMessage.priority}")
                 storage.recordDiagnostic("FCM_START", payload.sessionId, "priority=${remoteMessage.priority}")
                 launchForegroundOrFallback(
@@ -98,7 +123,8 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
 
         if (strategy == FgsStartMode.FALLBACK_NOTIFICATION) {
             Log.w(TAG, "FCM_FALLBACK sessionId=${payload.sessionId} reason=priority_${remoteMessage.priority}_bg")
-            storage.recordDiagnostic("FCM_FALLBACK", payload.sessionId, "priority=${remoteMessage.priority},fg=$inFg")
+            storage.recordDiagnostic("FGS_START_RESTRICTED", payload.sessionId, "priority=${remoteMessage.priority},fg=$inFg")
+            storage.recordDiagnostic("FALLBACK_NOTIFICATION_USED", payload.sessionId, "priority_downgraded_bg")
             handleStartFallback(storage, payload)
             return
         }
@@ -110,6 +136,10 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
 
         try {
             ContextCompat.startForegroundService(applicationContext, svcIntent)
+            val fgsRequestedMonoMs = SystemClock.elapsedRealtime()
+            storage.updateReceiverTimingTrace(payload.sessionId) { prev ->
+                prev.copy(fgsStartRequestedMonoMs = prev.fgsStartRequestedMonoMs ?: fgsRequestedMonoMs)
+            }
             storage.recordDiagnostic("FGS_REQUESTED", payload.sessionId, action.substringAfterLast('.'))
         } catch (e: Exception) {
             val isFgsDenied = (
@@ -121,8 +151,59 @@ class JoDeFirebaseMessagingService : FirebaseMessagingService() {
                 throw e
             }
             Log.w(TAG, "FCM_FGS_DENIED sessionId=${payload.sessionId} err=${e.javaClass.simpleName}")
-            storage.recordDiagnostic("FGS_DENIED_FALLBACK", payload.sessionId, e.javaClass.simpleName)
+            storage.recordDiagnostic("FGS_START_RESTRICTED", payload.sessionId, e.javaClass.simpleName)
+            storage.recordDiagnostic("FALLBACK_NOTIFICATION_USED", payload.sessionId, "fgs_denied_${e.javaClass.simpleName}")
             handleStartFallback(storage, payload)
+        }
+    }
+
+    private fun handleFriendRequestMessage(
+        data: Map<String, String>,
+        storage: JoDePushStorage,
+    ) {
+        val payload = JoDeSessionEvaluator.parseFriendRequestPushData(data)
+        if (payload == null) {
+            Log.w(TAG, "FR_IGNORED reason=malformed_payload")
+            storage.recordDiagnostic("FR_IGNORED", "", "malformed_payload")
+            return
+        }
+
+        val decision = JoDeSessionEvaluator.evaluateFriendRequestPush(
+            payload = payload,
+            localUid = storage.getCurrentUid(),
+            isAppInForeground = isAppInForeground(),
+            lastNotifiedVersion = storage.getLastFriendRequestVersion(payload.requestId),
+            lastDispatchId = storage.getLastFriendRequestDispatchId(payload.requestId),
+        )
+
+        when (decision) {
+            is FriendRequestPushDecision.Ignore -> {
+                Log.i(TAG, "FR_IGNORED requestId=${payload.requestId} reason=${decision.reason}")
+                storage.recordDiagnostic("FR_IGNORED", payload.requestId, decision.reason)
+            }
+
+            is FriendRequestPushDecision.ShowNotification -> {
+                val showSenderName = decision.payload.senderIdentityVisible && storage.isPreviewEnabled()
+                val lockVis = when (storage.getLockScreenVisibility()) {
+                    "secret" -> Notification.VISIBILITY_SECRET
+                    "private" -> Notification.VISIBILITY_PRIVATE
+                    else -> Notification.VISIBILITY_PUBLIC
+                }
+                storage.markFriendRequestNotified(
+                    requestId = decision.payload.requestId,
+                    version = decision.payload.requestVersion,
+                    dispatchId = decision.payload.dispatchId,
+                )
+                JoDeNotificationChannels.showFriendRequestNotification(
+                    context = applicationContext,
+                    requestId = decision.payload.requestId,
+                    senderName = decision.payload.senderDisplayName,
+                    senderIdentityVisible = showSenderName,
+                    lockscreenVisibility = lockVis,
+                )
+                Log.i(TAG, "FR_NOTIFIED requestId=${decision.payload.requestId} visible=$showSenderName")
+                storage.recordDiagnostic("FR_NOTIFIED", decision.payload.requestId, "visible=$showSenderName")
+            }
         }
     }
 

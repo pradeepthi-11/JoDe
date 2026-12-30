@@ -10,6 +10,20 @@ enum class PushMessageType {
     SESSION_STOP,
 }
 
+data class FriendRequestPushPayload(
+    val requestId: String,
+    val requestVersion: Long,
+    val senderUidHash: String,
+    val senderIdentityVisible: Boolean,
+    val senderDisplayName: String,
+    val dispatchId: String,
+)
+
+sealed class FriendRequestPushDecision {
+    data class Ignore(val reason: String) : FriendRequestPushDecision()
+    data class ShowNotification(val payload: FriendRequestPushPayload) : FriendRequestPushDecision()
+}
+
 data class IncomingPushPayload(
     val type: PushMessageType,
     val sessionId: String,
@@ -23,6 +37,7 @@ data class IncomingPushPayload(
     val createdAtMs: Long,
     val expiresAtMs: Long,
     val dispatchId: String,
+    val workerDispatchedAtMs: Long? = null,
 )
 
 data class VerifiedSessionSnapshot(
@@ -38,6 +53,27 @@ data class VerifiedSessionSnapshot(
     val createdAtMs: Long,
     val expiresAtMs: Long,
     val remainingMs: Long,
+    val verifyAuthMs: Long? = null,
+    val verifyDbMs: Long? = null,
+    val verifyWorkerTotalMs: Long? = null,
+)
+
+data class ReceiverTimingTrace(
+    val sessionId: String,
+    val createdAtUtcMs: Long? = null,
+    val workerDispatchedAtUtcMs: Long? = null,
+    val fcmReceivedUtcMs: Long? = null,
+    val fcmReceivedMonoMs: Long? = null,
+    val evalCompletedMonoMs: Long? = null,
+    val fgsStartRequestedMonoMs: Long? = null,
+    val serviceOnStartMonoMs: Long? = null,
+    val verifyStartMonoMs: Long? = null,
+    val verifyEndMonoMs: Long? = null,
+    val verifyHttpRoundTripMs: Long? = null,
+    val verifyWorkerTotalMs: Long? = null,
+    val verifyWorkerDbMs: Long? = null,
+    val vibrationStartedUtcMs: Long? = null,
+    val vibrationStartedMonoMs: Long? = null,
 )
 
 data class ActiveSessionState(
@@ -116,6 +152,7 @@ sealed class EvaluatedAction {
 
 object JoDeSessionEvaluator {
     private val SESSION_ID_REGEX = Regex("^[a-zA-Z0-9_-]{8,128}$")
+    private val REQUEST_ID_REGEX = Regex("^[a-zA-Z0-9_-]{4,140}$")
     private val VALID_RHYTHMS = setOf("steady", "pulse", "double-beat", "rapid")
     private val VALID_INTENSITIES = setOf("light", "medium", "heavy", "soft", "rigid")
     const val PENDING_VERIFY_TTL_MS = 65_000L
@@ -180,6 +217,7 @@ object JoDeSessionEvaluator {
 
         val dispatchId = data["dispatchId"]?.trim()?.ifEmpty { "$sessionId:$rawType:$sessionVersion" }
             ?: "$sessionId:$rawType:$sessionVersion"
+        val workerDispatchedAtMs = data["workerDispatchedAtMs"]?.trim()?.toLongOrNull()
 
         return IncomingPushPayload(
             type = type,
@@ -194,7 +232,63 @@ object JoDeSessionEvaluator {
             createdAtMs = createdAtMs,
             expiresAtMs = expiresAtMs,
             dispatchId = dispatchId,
+            workerDispatchedAtMs = workerDispatchedAtMs,
         )
+    }
+
+    fun parseFriendRequestPushData(data: Map<String, String>): FriendRequestPushPayload? {
+        if (data["type"]?.trim() != "FRIEND_REQUEST") return null
+        val requestId = (data["requestId"] ?: data["pairId"])?.trim() ?: return null
+        if (!REQUEST_ID_REGEX.matches(requestId)) return null
+
+        val requestVersion = data["requestVersion"]?.trim()?.toLongOrNull() ?: return null
+        if (requestVersion <= 0L) return null
+
+        val senderUidHash = data["senderUidHash"]?.trim() ?: return null
+        if (senderUidHash.length != 64) return null
+
+        val visible = data["senderIdentityVisible"]?.trim() == "true"
+        val senderDisplayName = if (visible) {
+            data["senderDisplayName"]?.trim()?.take(80).orEmpty()
+        } else {
+            ""
+        }
+        val dispatchId = data["dispatchId"]?.trim()?.ifEmpty { "$requestId:FRIEND_REQUEST:$requestVersion" }
+            ?: "$requestId:FRIEND_REQUEST:$requestVersion"
+
+        return FriendRequestPushPayload(
+            requestId = requestId,
+            requestVersion = requestVersion,
+            senderUidHash = senderUidHash,
+            senderIdentityVisible = visible && senderDisplayName.isNotEmpty(),
+            senderDisplayName = senderDisplayName,
+            dispatchId = dispatchId,
+        )
+    }
+
+    fun evaluateFriendRequestPush(
+        payload: FriendRequestPushPayload,
+        localUid: String?,
+        isAppInForeground: Boolean,
+        lastNotifiedVersion: Long? = null,
+        lastDispatchId: String? = null,
+    ): FriendRequestPushDecision {
+        if (localUid.isNullOrBlank()) {
+            return FriendRequestPushDecision.Ignore("not-authenticated")
+        }
+        if (sha256Hex(localUid) == payload.senderUidHash) {
+            return FriendRequestPushDecision.Ignore("sender-excluded")
+        }
+        if (isAppInForeground) {
+            return FriendRequestPushDecision.Ignore("foreground-suppressed")
+        }
+        if (!lastDispatchId.isNullOrBlank() && lastDispatchId == payload.dispatchId) {
+            return FriendRequestPushDecision.Ignore("duplicate-friend-request")
+        }
+        if (lastNotifiedVersion != null && payload.requestVersion <= lastNotifiedVersion) {
+            return FriendRequestPushDecision.Ignore("duplicate-friend-request")
+        }
+        return FriendRequestPushDecision.ShowNotification(payload)
     }
 
     fun evaluateIncomingPush(
@@ -461,5 +555,71 @@ object JoDeSessionEvaluator {
         val elapsedMs = max(0L, nowMonotonicMs - firstSeenMonotonicMs)
         val monotonicRemaining = max(0L, JoDeVibrationPatterns.MAX_SESSION_DURATION_MS - elapsedMs)
         return min(serverCapped, monotonicRemaining)
+    }
+
+    fun monotonicDurationMs(startMonoMs: Long?, endMonoMs: Long?): Long? {
+        if (startMonoMs == null || endMonoMs == null) return null
+        return max(0L, endMonoMs - startMonoMs)
+    }
+
+    fun utcDeltaMs(earlierUtcMs: Long?, laterUtcMs: Long?): Long? {
+        if (earlierUtcMs == null || laterUtcMs == null || earlierUtcMs <= 0L || laterUtcMs <= 0L) {
+            return null
+        }
+        return laterUtcMs - earlierUtcMs
+    }
+
+    fun formatDurationLabel(durationMs: Long?): String {
+        return if (durationMs != null && durationMs >= 0L) "$durationMs ms" else "Not measurable"
+    }
+
+    fun buildReceiverDiagnosticSummary(
+        trace: ReceiverTimingTrace,
+        clockOffsetMs: Long = 0L,
+    ): String {
+        val evalMs = monotonicDurationMs(trace.fcmReceivedMonoMs, trace.evalCompletedMonoMs)
+        val fgsRequestMs = monotonicDurationMs(trace.evalCompletedMonoMs, trace.fgsStartRequestedMonoMs)
+        val fgsLaunchDelayMs = monotonicDurationMs(trace.fgsStartRequestedMonoMs, trace.serviceOnStartMonoMs)
+        val preVerifyServiceMs = monotonicDurationMs(trace.serviceOnStartMonoMs, trace.verifyStartMonoMs)
+        val verifyHttpMs = trace.verifyHttpRoundTripMs
+            ?: monotonicDurationMs(trace.verifyStartMonoMs, trace.verifyEndMonoMs)
+        val postVerifyStartMs = monotonicDurationMs(trace.verifyEndMonoMs, trace.vibrationStartedMonoMs)
+        val receiverFcmToVibMs = monotonicDurationMs(trace.fcmReceivedMonoMs, trace.vibrationStartedMonoMs)
+        val nativeServiceStartupMs = monotonicDurationMs(trace.serviceOnStartMonoMs, trace.vibrationStartedMonoMs)
+
+        val fcmDeliveryUtcDeltaMs = utcDeltaMs(trace.workerDispatchedAtUtcMs, trace.fcmReceivedUtcMs)
+        val endToEndUtcDeltaMs = utcDeltaMs(trace.createdAtUtcMs, trace.vibrationStartedUtcMs)
+
+        val fcmDeliveryText = if (fcmDeliveryUtcDeltaMs != null) {
+            "$fcmDeliveryUtcDeltaMs ms (raw UTC delta; calibrated=${fcmDeliveryUtcDeltaMs + clockOffsetMs} ms; subject to clock skew)"
+        } else {
+            "Not measurable"
+        }
+        val endToEndText = if (endToEndUtcDeltaMs != null) {
+            "$endToEndUtcDeltaMs ms (raw UTC delta; calibrated=${endToEndUtcDeltaMs + clockOffsetMs} ms; subject to clock skew)"
+        } else {
+            "Not measurable"
+        }
+
+        return listOf(
+            "[JoDe Receiver Diagnostics] session=${trace.sessionId}",
+            "  Session created UTC (sender/server): ${trace.createdAtUtcMs ?: "Not measurable"}",
+            "  Worker FCM dispatched UTC (server): ${trace.workerDispatchedAtUtcMs ?: "Not measurable"}",
+            "  FCM received UTC (receiver clock): ${trace.fcmReceivedUtcMs ?: "Not measurable"}",
+            "  FCM delivery delay (Worker -> FCM received): $fcmDeliveryText",
+            "  Receiver eval duration (FCM recv -> eval done, monotonic): ${formatDurationLabel(evalMs)}",
+            "  FGS start request duration (eval -> startForegroundService, monotonic): ${formatDurationLabel(fgsRequestMs)}",
+            "  Android FGS dispatch delay (startForegroundService -> onStartCommand, monotonic): ${formatDurationLabel(fgsLaunchDelayMs)}",
+            "  Pre-verify service setup (onStartCommand -> verify start, monotonic): ${formatDurationLabel(preVerifyServiceMs)}",
+            "  Verify HTTP round-trip (/verify-device, monotonic): ${formatDurationLabel(verifyHttpMs)}",
+            "  Verify Worker processing (server report): ${formatDurationLabel(trace.verifyWorkerTotalMs)}",
+            "  Verify Worker DB read (server report): ${formatDurationLabel(trace.verifyWorkerDbMs)}",
+            "  Post-verify vibration setup (verify end -> vib start, monotonic): ${formatDurationLabel(postVerifyStartMs)}",
+            "  Native service startup (onStartCommand -> vib start, monotonic): ${formatDurationLabel(nativeServiceStartupMs)}",
+            "  Receiver total processing (FCM recv -> vib start, monotonic): ${formatDurationLabel(receiverFcmToVibMs)}",
+            "  Vibration started UTC (receiver clock): ${trace.vibrationStartedUtcMs ?: "Not measurable"}",
+            "  Estimated total sender-to-actual-vibration (UTC delta): $endToEndText",
+            "  Note: Cross-device UTC measurements depend on clock alignment (local offset=${clockOffsetMs} ms).",
+        ).joinToString("\n")
     }
 }

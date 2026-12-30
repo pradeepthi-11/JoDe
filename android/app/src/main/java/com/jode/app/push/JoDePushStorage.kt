@@ -26,7 +26,8 @@ class JoDePushStorage(context: Context) : SessionStateStore {
     }
 
     fun clearAuthConfig() {
-        prefs.edit()
+        val notifiedReqs = prefs.getStringSet(KEY_NOTIFIED_FR_IDS, emptySet()) ?: emptySet()
+        val editor = prefs.edit()
             .remove(KEY_UID)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_SECRET)
@@ -37,7 +38,13 @@ class JoDePushStorage(context: Context) : SessionStateStore {
             .remove(KEY_PEND_SET_MS)
             .remove(KEY_CONFIRMED_VIB_SESSION_ID)
             .remove(KEY_PENDING_STOPS)
-            .apply()
+            .remove(KEY_DISMISSED_OVERLAY_SESSIONS)
+            .remove(KEY_NOTIFIED_FR_IDS)
+        for (reqId in notifiedReqs) {
+            editor.remove(KEY_NOTIFIED_FR_VER_PREFIX + reqId)
+            editor.remove(KEY_NOTIFIED_FR_DISP_PREFIX + reqId)
+        }
+        editor.apply()
     }
 
     fun getCurrentUid(): String? = prefs.getString(KEY_UID, null)
@@ -101,6 +108,33 @@ class JoDePushStorage(context: Context) : SessionStateStore {
             .filter { it.isNotBlank() }
     }
 
+    @Synchronized
+    fun updateReceiverTimingTrace(
+        sessionId: String,
+        transform: (ReceiverTimingTrace) -> ReceiverTimingTrace,
+    ): ReceiverTimingTrace? {
+        return try {
+            if (sessionId.isBlank()) return null
+            val current = receiverTimingTraces[sessionId] ?: ReceiverTimingTrace(sessionId = sessionId)
+            val updated = transform(current)
+            receiverTimingTraces[sessionId] = updated
+            if (receiverTimingTraces.size > MAX_TRACE_SESSIONS) {
+                val oldestKey = receiverTimingTraces.keys.firstOrNull()
+                if (oldestKey != null) {
+                    receiverTimingTraces.remove(oldestKey)
+                }
+            }
+            updated
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun getReceiverTimingTrace(sessionId: String): ReceiverTimingTrace? {
+        return receiverTimingTraces[sessionId]
+    }
+
     fun saveNotificationPrefs(
         vibrationEnabled: Boolean,
         soundEnabled: Boolean,
@@ -120,6 +154,43 @@ class JoDePushStorage(context: Context) : SessionStateStore {
     fun isPreviewEnabled(): Boolean = prefs.getBoolean(KEY_PREVIEW_ENABLED, true)
     fun getLockScreenVisibility(): String =
         prefs.getString(KEY_LOCK_VISIBILITY, "public") ?: "public"
+    fun isLockScreenVisibilityPublic(): Boolean = getLockScreenVisibility() == "public"
+
+    fun setOverlayFeatureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_OVERLAY_FEATURE_ENABLED, enabled).apply()
+    }
+
+    fun isOverlayFeatureEnabled(): Boolean = prefs.getBoolean(KEY_OVERLAY_FEATURE_ENABLED, true)
+
+    @Synchronized
+    fun markOverlayDismissed(sessionId: String) {
+        if (sessionId.isBlank()) return
+        val currentSet = (prefs.getStringSet(KEY_DISMISSED_OVERLAY_SESSIONS, emptySet()) ?: emptySet()).toMutableSet()
+        if (currentSet.size >= MAX_DISMISSED_OVERLAYS && !currentSet.contains(sessionId)) {
+            val oldest = currentSet.firstOrNull()
+            if (oldest != null) {
+                currentSet.remove(oldest)
+            }
+        }
+        currentSet.add(sessionId)
+        prefs.edit().putStringSet(KEY_DISMISSED_OVERLAY_SESSIONS, currentSet).apply()
+    }
+
+    @Synchronized
+    fun isOverlayDismissed(sessionId: String): Boolean {
+        if (sessionId.isBlank()) return false
+        val dismissed = prefs.getStringSet(KEY_DISMISSED_OVERLAY_SESSIONS, emptySet()) ?: emptySet()
+        return dismissed.contains(sessionId)
+    }
+
+    @Synchronized
+    fun clearOverlayDismissed(sessionId: String) {
+        if (sessionId.isBlank()) return
+        val currentSet = (prefs.getStringSet(KEY_DISMISSED_OVERLAY_SESSIONS, emptySet()) ?: emptySet()).toMutableSet()
+        if (currentSet.remove(sessionId)) {
+            prefs.edit().putStringSet(KEY_DISMISSED_OVERLAY_SESSIONS, currentSet).apply()
+        }
+    }
 
     @Synchronized
     override fun getActiveSession(): ActiveSessionState? {
@@ -299,6 +370,42 @@ class JoDePushStorage(context: Context) : SessionStateStore {
         if (getConfirmedVibrationSessionId() == sessionId) {
             setConfirmedVibrationSessionId(null)
         }
+        clearOverlayDismissed(sessionId)
+    }
+
+    @Synchronized
+    fun getLastFriendRequestVersion(requestId: String): Long? {
+        if (requestId.isBlank()) return null
+        val v = prefs.getLong(KEY_NOTIFIED_FR_VER_PREFIX + requestId, 0L)
+        return if (v > 0L) v else null
+    }
+
+    @Synchronized
+    fun getLastFriendRequestDispatchId(requestId: String): String? {
+        if (requestId.isBlank()) return null
+        return prefs.getString(KEY_NOTIFIED_FR_DISP_PREFIX + requestId, null)
+    }
+
+    @Synchronized
+    fun markFriendRequestNotified(requestId: String, version: Long, dispatchId: String) {
+        if (requestId.isBlank()) return
+        val currentSet = (prefs.getStringSet(KEY_NOTIFIED_FR_IDS, emptySet()) ?: emptySet()).toMutableSet()
+        val editor = prefs.edit()
+        if (currentSet.size >= MAX_NOTIFIED_FR_REQUESTS && !currentSet.contains(requestId)) {
+            val oldest = currentSet.firstOrNull()
+            if (oldest != null) {
+                currentSet.remove(oldest)
+                editor.remove(KEY_NOTIFIED_FR_VER_PREFIX + oldest)
+                editor.remove(KEY_NOTIFIED_FR_DISP_PREFIX + oldest)
+            }
+        }
+        currentSet.add(requestId)
+        val prevVersion = prefs.getLong(KEY_NOTIFIED_FR_VER_PREFIX + requestId, 0L)
+        editor
+            .putStringSet(KEY_NOTIFIED_FR_IDS, currentSet)
+            .putLong(KEY_NOTIFIED_FR_VER_PREFIX + requestId, maxOf(prevVersion, version))
+            .putString(KEY_NOTIFIED_FR_DISP_PREFIX + requestId, dispatchId)
+            .apply()
     }
 
     companion object {
@@ -340,5 +447,14 @@ class JoDePushStorage(context: Context) : SessionStateStore {
         private const val KEY_CONFIRMED_VIB_SESSION_ID = "confirmed_vib_session_id"
         private const val KEY_DIAGNOSTICS_LOG = "vibration_diagnostics_log"
         private const val MAX_DIAGNOSTIC_ENTRIES = 40
+        private const val KEY_NOTIFIED_FR_IDS = "notified_friend_req_ids"
+        private const val KEY_NOTIFIED_FR_VER_PREFIX = "notified_friend_req_ver_"
+        private const val KEY_NOTIFIED_FR_DISP_PREFIX = "notified_friend_req_disp_"
+        private const val MAX_NOTIFIED_FR_REQUESTS = 40
+        private const val KEY_OVERLAY_FEATURE_ENABLED = "pref_overlay_feature_enabled"
+        private const val KEY_DISMISSED_OVERLAY_SESSIONS = "dismissed_overlay_session_ids"
+        private const val MAX_DISMISSED_OVERLAYS = 40
+        private const val MAX_TRACE_SESSIONS = 15
+        private val receiverTimingTraces = LinkedHashMap<String, ReceiverTimingTrace>()
     }
 }
