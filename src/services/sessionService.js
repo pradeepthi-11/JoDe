@@ -15,8 +15,10 @@ import { getWorkerBaseUrl } from '../constants/appConfig';
 import { updateUserDisplayName } from './joDeIdService';
 import {
   buildParticipantIds,
+  buildSenderDiagnosticSummary,
   computeClockOffsetMs,
   executeWorkerFetch,
+  getMonotonicNowMs,
   MAX_SESSION_RECIPIENTS,
   SESSION_SAFETY_TIMEOUT_MS,
   VALID_INTENSITY_IDS,
@@ -29,6 +31,64 @@ import {
 } from './vibrationService';
 
 export { SESSION_SAFETY_TIMEOUT_MS };
+
+const MAX_SENDER_TRACES = 20;
+const senderDiagnosticTraces = new Map();
+
+function saveSenderDiagnosticTrace(sessionId, patch) {
+  try {
+    if (!sessionId) return null;
+    const prev = senderDiagnosticTraces.get(sessionId) || { sessionId };
+    const next = { ...prev, ...patch, sessionId };
+    senderDiagnosticTraces.set(sessionId, next);
+    if (senderDiagnosticTraces.size > MAX_SENDER_TRACES) {
+      const oldestKey = senderDiagnosticTraces.keys().next().value;
+      if (oldestKey) senderDiagnosticTraces.delete(oldestKey);
+    }
+    return buildSenderDiagnosticSummary(next);
+  } catch {
+    return null;
+  }
+}
+
+export function recordSenderActivationAck({
+  sessionId,
+  observedUtcMs = Date.now(),
+  observedMonoMs = getMonotonicNowMs(),
+} = {}) {
+  try {
+    if (!sessionId) return null;
+    const existing = senderDiagnosticTraces.get(sessionId);
+    if (!existing || typeof existing.receiverAckMonoMs === 'number') {
+      return existing ? buildSenderDiagnosticSummary(existing) : null;
+    }
+    const summary = saveSenderDiagnosticTrace(sessionId, {
+      receiverAckUtcMs: observedUtcMs,
+      receiverAckMonoMs: observedMonoMs,
+    });
+    if (summary) {
+      console.info(summary.formattedText);
+    }
+    return summary;
+  } catch {
+    return null;
+  }
+}
+
+export function getLatestSenderSessionDiagnostics(sessionId = null) {
+  try {
+    if (sessionId && senderDiagnosticTraces.has(sessionId)) {
+      return buildSenderDiagnosticSummary(senderDiagnosticTraces.get(sessionId));
+    }
+    const keys = Array.from(senderDiagnosticTraces.keys());
+    const lastKey = keys[keys.length - 1];
+    return lastKey
+      ? buildSenderDiagnosticSummary(senderDiagnosticTraces.get(lastKey))
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function createSessionError(message, reason) {
   const err = new Error(message);
@@ -48,6 +108,7 @@ async function callWorkerSessionApi(
     expectedUid = null,
     signal = undefined,
     timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+    onTimings = null,
   } = options || {};
   if (signal?.aborted) {
     throw createSessionError('Session request was cancelled.', 'request-aborted');
@@ -59,8 +120,11 @@ async function callWorkerSessionApi(
       'unauthenticated'
     );
   }
+  const tokenStartMonoMs = getMonotonicNowMs();
   const idToken = await currentUser.getIdToken();
-  return executeWorkerFetch({
+  const tokenEndMonoMs = getMonotonicNowMs();
+  const httpStartMonoMs = getMonotonicNowMs();
+  const payload = await executeWorkerFetch({
     url: `${workerBaseUrl}${path}`,
     method,
     idToken,
@@ -72,6 +136,20 @@ async function callWorkerSessionApi(
       return Boolean(liveUid) && (!expectedUid || liveUid === expectedUid);
     },
   });
+  const httpEndMonoMs = getMonotonicNowMs();
+  if (typeof onTimings === 'function') {
+    try {
+      onTimings({
+        tokenStartMonoMs,
+        tokenEndMonoMs,
+        httpStartMonoMs,
+        httpEndMonoMs,
+      });
+    } catch {
+      // Never allow diagnostic capture to interrupt session responses
+    }
+  }
+  return payload;
 }
 
 export function mapSessionError(error) {
@@ -157,7 +235,16 @@ export async function createRemoteWaveSession({
   intensityId = 'medium',
   signal = undefined,
   timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+  diagnosticContext = null,
 }) {
+  const tapUtcMs =
+    typeof diagnosticContext?.tapUtcMs === 'number'
+      ? diagnosticContext.tapUtcMs
+      : Date.now();
+  const tapMonoMs =
+    typeof diagnosticContext?.tapMonoMs === 'number'
+      ? diagnosticContext.tapMonoMs
+      : getMonotonicNowMs();
   if (signal?.aborted) {
     throw createSessionError('Session request was cancelled.', 'request-aborted');
   }
@@ -197,6 +284,7 @@ export async function createRemoteWaveSession({
 
   const workerUrl = getWorkerBaseUrl();
   if (workerUrl && auth.currentUser?.uid === activeUid) {
+    let apiTimings = null;
     const res = await callWorkerSessionApi(
       workerUrl,
       'POST',
@@ -215,8 +303,28 @@ export async function createRemoteWaveSession({
         expectedUid: activeUid,
         signal,
         timeoutMs,
+        onTimings: (timings) => {
+          apiTimings = timings;
+        },
       }
     );
+    try {
+      const responseUtcMs = Date.now();
+      const responseMonoMs = getMonotonicNowMs();
+      const summary = saveSenderDiagnosticTrace(res.session?.sessionId, {
+        tapUtcMs,
+        tapMonoMs,
+        ...(apiTimings || {}),
+        responseUtcMs,
+        responseMonoMs,
+        workerDiagnostics: res.diagnostics || null,
+      });
+      if (summary) {
+        console.info(summary.formattedText);
+      }
+    } catch {
+      // Never allow diagnostic formatting to interrupt session creation
+    }
     return res.session;
   }
 

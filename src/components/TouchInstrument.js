@@ -19,11 +19,11 @@ export function TouchInstrument({
   pressSignal,
   onPress,
 }) {
-  const { width } = useWindowDimensions();
-  const scaleFactor = width < 360 ? 0.88 : 1;
-  const stageSize = Math.round(238 * scaleFactor);
-  const coreSize = Math.round(176 * scaleFactor);
-  const haloSize = Math.round(206 * scaleFactor);
+  const { width, height } = useWindowDimensions();
+  const scaleFactor = width < 360 || height < 700 ? 0.88 : 1;
+  const stageSize = Math.round(224 * scaleFactor);
+  const coreSize = Math.round(168 * scaleFactor);
+  const haloSize = Math.round(196 * scaleFactor);
 
   const pressScale = useRef(new Animated.Value(1)).current;
   const rippleOne = useRef(new Animated.Value(0)).current;
@@ -127,7 +127,7 @@ export function TouchInstrument({
     outputRange: [0.5, 0.14],
   });
 
-  const centerTitle = isActive ? 'STOP' : 'IRRITATE';
+  const centerTitle = isActive ? 'STOP' : 'TOUCH';
   const centerSub = isActive ? `${rhythmLabel} • ${elapsedText}` : rhythmLabel;
 
   return (
@@ -203,7 +203,7 @@ export function TouchInstrument({
           accessibilityLabel={
             isActive
               ? 'Stop continuous vibration session'
-              : 'Start continuous irritate wave'
+              : 'Send touch wave'
           }
           disabled={disabled}
           onPress={onPress}
@@ -241,7 +241,7 @@ export function TouchInstrument({
             <IrritateWaveIcon
               color={theme.textOnPrimary}
               accentColor={theme.textOnPrimary}
-              size={28}
+              size={30}
             />
           </View>
 
@@ -291,16 +291,16 @@ const styles = StyleSheet.create({
   },
   innerSpecRing: {
     position: 'absolute',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.28)',
+    borderWidth: 1.4,
+    borderColor: 'rgba(255, 255, 255, 0.42)',
   },
   iconWrap: {
-    marginBottom: 10,
+    marginBottom: 8,
   },
   mainLabel: {
-    fontSize: 20,
-    fontWeight: '800',
-    letterSpacing: 2.2,
+    fontSize: 22,
+    fontWeight: '700',
+    letterSpacing: 1.6,
   },
   subLabel: {
     marginTop: 4,

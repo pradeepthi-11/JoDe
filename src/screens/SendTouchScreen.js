@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -15,20 +15,15 @@ import {
   INTENSITY_OPTIONS,
 } from '../constants/hapticsConfig';
 import { RADII, SPACING, THEMES } from '../constants/themes';
-import {
-  createIdleSessionState,
-  startLocalWavePreview,
-  stopLocalWavePreview,
-  switchLocalPreviewRhythm,
-} from '../services/sessionService';
-import {
-  stopContinuousVibration,
-  triggerSelectionTick,
-} from '../services/vibrationService';
+import { triggerSelectionTick } from '../services/vibrationService';
 import { formatSyncTimestamp } from '../utils/friendRules';
-import { getSenderConnectionState } from '../utils/sessionRules';
+import {
+  formatRecipientsLabel,
+  getSenderConnectionState,
+} from '../utils/sessionRules';
 import { ChevronRightIcon, IrritateWaveIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import { JoDeSymbol } from '../components/JoDeWordmark';
 import { OptionChipGroup } from '../components/OptionChipGroup';
 import { ScreenHeader } from '../components/ScreenHeader';
 
@@ -60,7 +55,7 @@ export function SendTouchScreen({
   onOpenRecipients,
   onOpenNotifications,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -79,20 +74,19 @@ export function SendTouchScreen({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [localError, setLocalError] = useState('');
 
-  // Strictly isolated local preview test (never used by remote sender flow)
-  const [previewSession, setPreviewSession] = useState(() =>
-    createIdleSessionState()
-  );
-  const previewRef = useRef(previewSession);
-  previewRef.current = previewSession;
-  const isPreviewActive = previewSession.status === 'active';
-
+  // Strictly isolated incoming state (no TEST PREVIEW controls)
   const isOutgoingActive =
     outgoingSession?.status === 'waiting' ||
     outgoingSession?.status === 'active';
   const isIncomingActive =
     incomingSession?.status === 'waiting' ||
     incomingSession?.status === 'active';
+
+  useEffect(() => {
+    if (!isIncomingActive && viewRole === 'receiver') {
+      setViewRole('sender');
+    }
+  }, [isIncomingActive, viewRole]);
 
   useEffect(() => {
     if (!outgoingSession?.rhythmId) return;
@@ -110,7 +104,7 @@ export function SendTouchScreen({
     const activeRemote = viewRole === 'sender' ? outgoingSession : incomingSession;
     const running =
       activeRemote?.status === 'waiting' || activeRemote?.status === 'active';
-    if (!running && !isPreviewActive) {
+    if (!running) {
       setElapsedSeconds(0);
       return undefined;
     }
@@ -126,17 +120,7 @@ export function SendTouchScreen({
     outgoingSession?.status,
     incomingSession?.sessionId,
     incomingSession?.status,
-    isPreviewActive,
   ]);
-
-  // Cleanup only local preview vibration if unmounting without disturbing real remote incoming vibration
-  useEffect(() => {
-    return () => {
-      if (previewRef.current.status === 'active' && !isIncomingActive) {
-        stopContinuousVibration();
-      }
-    };
-  }, [isIncomingActive]);
 
   const handleSelectRhythm = async (option) => {
     setSelectedRhythm(option);
@@ -148,16 +132,6 @@ export function SendTouchScreen({
         intensityId: selectedIntensity.id,
       });
       if (!res?.ok && res?.message) setLocalError(res.message);
-      return;
-    }
-
-    if (viewRole === 'receiver' && isPreviewActive) {
-      const res = switchLocalPreviewRhythm({
-        currentSession: previewRef.current,
-        rhythm: option,
-        intensityId: selectedIntensity.id,
-      });
-      setPreviewSession(res.session);
       return;
     }
 
@@ -180,12 +154,16 @@ export function SendTouchScreen({
     triggerSelectionTick();
   };
 
+  const safeSelectedFriends = Array.isArray(selectedFriends)
+    ? selectedFriends.filter(Boolean)
+    : [];
+
   // SENDER ONLY: Starts remote Firestore session without ever triggering local vibration
   const handleStartRemote = async () => {
     if (isConnecting) return;
     setLocalError('');
 
-    if (selectedFriends.length === 0) {
+    if (safeSelectedFriends.length === 0) {
       setLocalError('Select at least 1 accepted friend before pressing IRRITATE.');
       return;
     }
@@ -200,38 +178,12 @@ export function SendTouchScreen({
     }
   };
 
-  const handleTogglePreview = () => {
-    if (isIncomingActive) return;
-    if (isPreviewActive) {
-      const res = stopLocalWavePreview({
-        currentSession: previewRef.current,
-        reason: 'Local test preview stopped',
-      });
-      setPreviewSession(res.session);
-      return;
-    }
-    const res = startLocalWavePreview({
-      currentSession: previewRef.current,
-      rhythm: selectedRhythm,
-      intensityId: selectedIntensity.id,
-    });
-    setPreviewSession(res.session);
-  };
-
   const connectionState = getSenderConnectionState(
     outgoingSession || lastEndedOutgoing,
     isConnecting
   );
 
-  const recipientsLabel =
-    selectedFriends.length === 0
-      ? '0 friends selected'
-      : selectedFriends.length === 1
-        ? `${selectedFriends[0].displayName} (@${selectedFriends[0].joDeId})`
-        : `${selectedFriends.length} friends (${selectedFriends
-            .slice(0, 2)
-            .map((f) => `@${f.joDeId}`)
-            .join(', ')}${selectedFriends.length > 2 ? ', ...' : ''})`;
+  const recipientsLabel = formatRecipientsLabel(safeSelectedFriends);
 
   const displayNotificationTitle = senderIdentityVisible
     ? 'JoDe • Your Display Name'
@@ -243,11 +195,9 @@ export function SendTouchScreen({
     CONTINUOUS_PATTERNS.find((p) => p.id === incomingSession?.rhythmId)?.label ||
     selectedRhythm.label;
 
-  const incomingSenderName = incomingSession
-    ? incomingSession.senderIdentityVisible
-      ? incomingSession.senderDisplayName || 'Friend'
-      : 'Private Touch'
-    : 'No active incoming wave';
+  const incomingSenderName = incomingSession?.senderIdentityVisible
+    ? incomingSession.senderDisplayName || 'Friend'
+    : 'Private Touch';
 
   const handleManualRefresh = async () => {
     if (refreshing || !onRefresh) return;
@@ -263,16 +213,11 @@ export function SendTouchScreen({
     <AtmosphericBackground theme={theme}>
       <ScreenHeader
         title="Touch Session"
-        subtitle="Two-way Continuous Wave"
+        subtitle="Rhythm, strength & identity"
         rightText={formatSyncTimestamp(lastUpdatedAt) || undefined}
         onRefresh={handleManualRefresh}
         refreshing={refreshing}
-        onBack={() => {
-          if (previewRef.current.status === 'active' && !isIncomingActive) {
-            stopContinuousVibration();
-          }
-          onBack();
-        }}
+        onBack={onBack}
         theme={theme}
       />
 
@@ -291,46 +236,45 @@ export function SendTouchScreen({
         }
         showsVerticalScrollIndicator={false}
       >
-        <View style={[styles.roleTabs, { borderBottomColor: theme.border }]}>
-          {[
-            { id: 'sender', label: 'Sender Flow' },
-            {
-              id: 'receiver',
-              label: isIncomingActive ? 'Incoming (Live)' : 'Incoming View',
-            },
-          ].map((item) => {
-            const active = viewRole === item.id;
-            return (
-              <Pressable
-                key={item.id}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  triggerSelectionTick();
-                  setViewRole(item.id);
-                }}
-                style={[
-                  styles.roleTab,
-                  {
-                    borderBottomColor: active ? theme.primary : 'transparent',
-                  },
-                ]}
-              >
-                <Text
+        {isIncomingActive ? (
+          <View style={[styles.roleTabs, { borderBottomColor: theme.border }]}>
+            {[
+              { id: 'sender', label: 'Sender Flow' },
+              { id: 'receiver', label: 'Incoming (Live)' },
+            ].map((item) => {
+              const active = viewRole === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    triggerSelectionTick();
+                    setViewRole(item.id);
+                  }}
                   style={[
-                    styles.roleTabText,
+                    styles.roleTab,
                     {
-                      color: active ? theme.primary : theme.textMuted,
-                      fontWeight: active ? '700' : '500',
+                      borderBottomColor: active ? theme.primary : 'transparent',
                     },
                   ]}
                 >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+                  <Text
+                    style={[
+                      styles.roleTabText,
+                      {
+                        color: active ? theme.primary : theme.textMuted,
+                        fontWeight: active ? '700' : '500',
+                      },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
 
         {localError || sessionSyncError ? (
           <View
@@ -348,7 +292,7 @@ export function SendTouchScreen({
           </View>
         ) : null}
 
-        {viewRole === 'sender' ? (
+        {viewRole === 'sender' || !isIncomingActive ? (
           <>
             <Pressable
               accessibilityRole="button"
@@ -372,7 +316,7 @@ export function SendTouchScreen({
                     styles.lineTitle,
                     {
                       color:
-                        selectedFriends.length > 0
+                        safeSelectedFriends.length > 0
                           ? theme.primary
                           : theme.textPrimary,
                     },
@@ -452,11 +396,7 @@ export function SendTouchScreen({
               ]}
             >
               <View style={styles.notifTopRow}>
-                <IrritateWaveIcon
-                  color={theme.primary}
-                  accentColor={theme.accent}
-                  size={18}
-                />
+                <JoDeSymbol size={18} />
                 <Text
                   style={[styles.notifTitle, { color: theme.textPrimary }]}
                   numberOfLines={1}
@@ -547,7 +487,9 @@ export function SendTouchScreen({
                           ? theme.primaryPressed
                           : theme.primary,
                         opacity:
-                          isConnecting || selectedFriends.length === 0 ? 0.65 : 1,
+                          isConnecting || safeSelectedFriends.length === 0
+                            ? 0.65
+                            : 1,
                       },
                     ]}
                   >
@@ -582,131 +524,72 @@ export function SendTouchScreen({
             </View>
           </>
         ) : (
-          /* Receiver Incoming View + Isolated Local Vibration Test */
+          /* Live Incoming View (only rendered while a genuine remote incoming session is active) */
           <View style={styles.incomingStage}>
             <View
               style={[
                 styles.incomingCard,
                 {
                   backgroundColor: theme.surface,
-                  borderColor: isIncomingActive ? theme.primary : theme.border,
+                  borderColor: theme.primary,
                 },
               ]}
             >
               <Text style={[styles.overline, { color: theme.textMuted }]}>
-                INCOMING WAVE SESSION
+                ACTIVE INCOMING TOUCH
               </Text>
               <Text style={[styles.incomingSender, { color: theme.textPrimary }]}>
                 {incomingSenderName}
               </Text>
-              {isIncomingActive ? (
-                <>
-                  <Text
-                    style={[styles.incomingMeta, { color: theme.textSecondary }]}
-                  >
-                    Rhythm: {incomingRhythmLabel} •{' '}
-                    {incomingSession.senderIdentityVisible
-                      ? 'Identity visible'
-                      : 'Identity hidden by sender'}
-                  </Text>
-                  <Text
-                    style={[styles.incomingMsg, { color: theme.textPrimary }]}
-                  >
-                    "{incomingSession.customMessage || 'You received a touch!'}"
-                  </Text>
-                  <Text style={[styles.syncDetail, { color: theme.primary }]}>
-                    {vibrationEnabled
-                      ? 'Connected • Vibrating on this device'
-                      : 'Connected • Vibration disabled in your settings'}
-                  </Text>
-                </>
-              ) : (
-                <Text
-                  style={[styles.incomingMeta, { color: theme.textSecondary }]}
-                >
-                  Keep JoDe open to receive real-time remote vibrations from accepted friends.
-                </Text>
-              )}
+              <Text style={[styles.incomingMeta, { color: theme.textSecondary }]}>
+                Rhythm: {incomingRhythmLabel} •{' '}
+                {incomingSession.senderIdentityVisible
+                  ? 'Identity visible'
+                  : 'Identity hidden by sender'}
+              </Text>
+              <Text style={[styles.incomingMsg, { color: theme.textPrimary }]}>
+                "{incomingSession.customMessage || 'You received a touch!'}"
+              </Text>
+              <Text style={[styles.syncDetail, { color: theme.primary }]}>
+                {vibrationEnabled
+                  ? 'Vibrating on this device'
+                  : 'Vibration disabled in your JoDe settings'}
+              </Text>
             </View>
 
             <View style={styles.circleActionWrap}>
-              {isIncomingActive ? (
-                <>
-                  <Text
-                    style={[
-                      styles.timerText,
-                      { color: theme.primary },
-                      styles.tabularNums,
-                    ]}
-                  >
-                    Active • {formatElapsed(elapsedSeconds)}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => onStopIncomingSession('receiver')}
-                    style={({ pressed }) => [
-                      styles.circleStopBtn,
-                      {
-                        backgroundColor: pressed
-                          ? theme.dangerSoft
-                          : theme.danger,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.circleBtnLabel,
-                        { color: theme.textOnPrimary },
-                      ]}
-                    >
-                      STOP / DECLINE
-                    </Text>
-                  </Pressable>
-                </>
-              ) : (
-                <>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={handleTogglePreview}
-                    style={({ pressed }) => [
-                      isPreviewActive
-                        ? styles.circleStopBtn
-                        : styles.circleStartBtn,
-                      {
-                        backgroundColor: isPreviewActive
-                          ? pressed
-                            ? theme.dangerSoft
-                            : theme.danger
-                          : pressed
-                            ? theme.primaryPressed
-                            : theme.primary,
-                      },
-                    ]}
-                  >
-                    <IrritateWaveIcon
-                      color={theme.textOnPrimary}
-                      accentColor={theme.textOnPrimary}
-                      size={22}
-                    />
-                    <Text
-                      style={[
-                        styles.circleBtnLabel,
-                        { color: theme.textOnPrimary },
-                      ]}
-                    >
-                      {isPreviewActive ? 'STOP PREVIEW' : 'TEST PREVIEW'}
-                    </Text>
-                  </Pressable>
-                  <Text style={[styles.syncDetail, { color: theme.textSecondary }]}>
-                    {isPreviewActive
-                      ? `Local "${selectedRhythm.label}" test running (${formatElapsed(elapsedSeconds)})`
-                      : 'Local preview tests vibration on this device only.'}
-                  </Text>
-                </>
-              )}
+              <Text
+                style={[
+                  styles.timerText,
+                  { color: theme.primary },
+                  styles.tabularNums,
+                ]}
+              >
+                Active • {formatElapsed(elapsedSeconds)}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => onStopIncomingSession('receiver')}
+                style={({ pressed }) => [
+                  styles.circleStopBtn,
+                  {
+                    backgroundColor: pressed ? theme.dangerSoft : theme.danger,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.circleBtnLabel,
+                    { color: theme.textOnPrimary },
+                  ]}
+                >
+                  STOP
+                </Text>
+              </Pressable>
 
               <Text style={[styles.safetyHint, { color: theme.textMuted }]}>
-                Either sender or receiver can press STOP at any time. Sessions auto-stop after 120 seconds if connection drops.
+                Either sender or receiver can press STOP at any time. Sessions
+                auto-stop after 120 seconds.
               </Text>
             </View>
           </View>

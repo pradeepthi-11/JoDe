@@ -6,16 +6,19 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { SPACING, THEMES } from '../constants/themes';
+import {
+  DEFAULT_THEME_ID,
+  SPACING,
+  THEMES,
+  VALID_THEME_IDS,
+} from '../constants/themes';
 import { triggerSelectionTick } from '../services/vibrationService';
 import { CheckIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
 import { ScreenHeader } from '../components/ScreenHeader';
 
-const THEME_ORDER = ['ocean', 'sunset', 'coastal'];
-
 export function ThemeSelectionScreen({ themeId, onSelectTheme, onBack }) {
-  const activeTheme = THEMES[themeId] || THEMES.ocean;
+  const activeTheme = THEMES[themeId] || THEMES[DEFAULT_THEME_ID];
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -35,7 +38,7 @@ export function ThemeSelectionScreen({ themeId, onSelectTheme, onBack }) {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.list}>
-          {THEME_ORDER.map((id) => {
+          {VALID_THEME_IDS.map((id) => {
             const item = THEMES[id];
             const selected = item.id === activeTheme.id;
 

@@ -24,14 +24,16 @@ import {
   EyeIcon,
   EyeOffIcon,
   GoogleGIcon,
-  IrritateWaveIcon,
 } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import {
+  JoDeSymbol,
+  JoDeWordmark,
+  JODE_BRAND_CYAN,
+} from '../components/JoDeWordmark';
 
-const THEME_CYCLE = ['ocean', 'sunset', 'coastal'];
-
-export function LoginScreen({ themeId, onCycleTheme, onNavigateToSignup }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+export function LoginScreen({ themeId, onNavigateToSignup }) {
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -47,14 +49,6 @@ export function LoginScreen({ themeId, onCycleTheme, onNavigateToSignup }) {
 
   const topInset =
     Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 12 : 54;
-
-  const handleThemeCycle = () => {
-    if (!onCycleTheme) return;
-    triggerSelectionTick();
-    const idx = THEME_CYCLE.indexOf(theme.id);
-    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
-    onCycleTheme(next);
-  };
 
   const handleSignIn = async () => {
     if (submitting || resetting) return;
@@ -133,44 +127,18 @@ export function LoginScreen({ themeId, onCycleTheme, onNavigateToSignup }) {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Quiet Theme Switcher */}
-          <View style={styles.topRow}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Switch color theme"
-              onPress={handleThemeCycle}
-              style={({ pressed }) => [
-                styles.themePill,
-                {
-                  backgroundColor: theme.surfaceSolid,
-                  borderColor: theme.border,
-                  opacity: pressed ? 0.8 : 1,
-                },
-              ]}
-            >
-              <View
-                style={[styles.themeDot, { backgroundColor: theme.primary }]}
-              />
-              <Text style={[styles.themeLabel, { color: theme.textSecondary }]}>
-                {theme.label}
-              </Text>
-            </Pressable>
-          </View>
-
           {/* Brand Header */}
           <View style={styles.brandHeader}>
-            <View
-              style={[styles.logoCircle, { backgroundColor: theme.primary }]}
-            >
-              <IrritateWaveIcon
-                color={theme.textOnPrimary}
-                accentColor={theme.textOnPrimary}
-                size={26}
-              />
-            </View>
-            <Text style={[styles.brandName, { color: theme.textPrimary }]}>
-              JoDe
-            </Text>
+            <JoDeSymbol
+              size={68}
+              accessible
+              accessibilityLabel="JoDe vibration symbol"
+            />
+            <JoDeWordmark
+              color={JODE_BRAND_CYAN}
+              size={30}
+              style={styles.brandName}
+            />
             <Text style={[styles.welcomeText, { color: theme.textSecondary }]}>
               Welcome back. Sign in to send continuous touches across any distance.
             </Text>
@@ -393,38 +361,9 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     paddingBottom: 32,
   },
-  topRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-  },
-  themePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: RADII.pill,
-    borderWidth: 1,
-  },
-  themeDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  themeLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
   brandHeader: {
-    marginTop: 22,
+    marginTop: 32,
     alignItems: 'center',
-  },
-  logoCircle: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   brandName: {
     ...TYPOGRAPHY.brand,

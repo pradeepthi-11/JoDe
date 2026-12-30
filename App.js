@@ -7,11 +7,18 @@ import {
   StyleSheet,
   View,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
 import { auth } from './firebase';
 import { getWorkerBaseUrl, isWorkerPushConfigured } from './src/constants/appConfig';
 import { CONTINUOUS_PATTERNS } from './src/constants/hapticsConfig';
-import { THEMES } from './src/constants/themes';
+import {
+  DEFAULT_THEME_ID,
+  isValidThemeId,
+  migrateSavedThemePreference,
+  resolvePreferredThemeId,
+  THEMES,
+} from './src/constants/themes';
 import {
   signOutCurrentUser,
   subscribeToAuthState,
@@ -33,16 +40,23 @@ import {
   fetchTouchSessionsSnapshot,
   mapSessionError,
   measureServerClockOffset,
+  recordSenderActivationAck,
   SESSION_SAFETY_TIMEOUT_MS,
   stopRemoteWaveSession,
   subscribeToTouchSessions,
   updateRemoteWaveRhythm,
 } from './src/services/sessionService';
 import {
+  createDevicePresenceSession,
+  createFriendsPresenceManager,
+  syncPresenceFriendLinks,
+} from './src/services/presenceService';
+import {
   startContinuousVibration,
   stopContinuousVibration,
 } from './src/services/vibrationService';
 import {
+  getInitialNotificationLaunch,
   getActiveNativeSession,
   hasNativePushModule,
   registerCurrentDeviceForPush,
@@ -61,21 +75,30 @@ import {
   canAcknowledgeIncomingVibration,
   canStartNewOutgoingSession,
   decideNativeStopSessionId,
+  evaluateDeviceRegistrationNeed,
+  getDeviceRetryDelayMs,
+  getMonotonicNowMs,
   getReceiverVibrationKey,
+  getStopConfirmationNotice,
   invalidateRequestLifecycle,
   isRemoteSessionStale,
   MAX_SESSION_RECIPIENTS,
   needsServerClockCalibration,
+  resolveActiveIncomingExperience,
   runWithInFlightMutex,
   selectRelevantTouchSessions,
   shouldTriggerNativeForegroundStart,
 } from './src/utils/sessionRules';
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  normalizeNotificationPrefs,
+} from './src/utils/notificationChannelRules';
 import { BottomTabBar } from './src/components/BottomTabBar';
-import { IncomingWaveBanner } from './src/components/IncomingWaveBanner';
 import { AddFriendsScreen } from './src/screens/AddFriendsScreen';
 import { AuthLoadingScreen } from './src/screens/AuthLoadingScreen';
 import { FriendsScreen } from './src/screens/FriendsScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
+import { IncomingTouchScreen } from './src/screens/IncomingTouchScreen';
 import { JoDeIdScreen } from './src/screens/JoDeIdScreen';
 import { LoginScreen } from './src/screens/LoginScreen';
 import { NotificationCustomizationScreen } from './src/screens/NotificationCustomizationScreen';
@@ -88,8 +111,12 @@ import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SignupScreen } from './src/screens/SignupScreen';
 import { ThemeSelectionScreen } from './src/screens/ThemeSelectionScreen';
 
+const NOTIFICATION_PREFS_STORAGE_KEY = 'jode_notification_prefs_v1';
+const THEME_PREF_STORAGE_KEY = 'jode_theme_id_v1';
+
 export default function App() {
-  const [themeId, setThemeId] = useState('ocean');
+  const [themeId, setThemeId] = useState(DEFAULT_THEME_ID);
+  const [themeHydrated, setThemeHydrated] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState(null);
   const [authScreen, setAuthScreen] = useState('login');
@@ -109,10 +136,12 @@ export default function App() {
 
   const [friendRequests, setFriendRequests] = useState([]);
   const [friendships, setFriendships] = useState([]);
+  const [friendPresenceMap, setFriendPresenceMap] = useState({});
   const [friendRequestsSyncError, setFriendRequestsSyncError] = useState('');
   const [friendshipsSyncError, setFriendshipsSyncError] = useState('');
   const [friendsInitialLoading, setFriendsInitialLoading] = useState(false);
   const [selectedFriendUids, setSelectedFriendUids] = useState([]);
+  const [focusedFriendRequestId, setFocusedFriendRequestId] = useState('');
 
   const [refreshingFriends, setRefreshingFriends] = useState(false);
   const [refreshingRequests, setRefreshingRequests] = useState(false);
@@ -125,6 +154,9 @@ export default function App() {
   const [touchSessions, setTouchSessions] = useState([]);
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [confirmedNativeSessionId, setConfirmedNativeSessionId] = useState('');
+  const [nativeActiveIncoming, setNativeActiveIncoming] = useState(null);
+  const [locallyEndedSessions, setLocallyEndedSessions] = useState({});
+  const [stopConfirmationNotice, setStopConfirmationNotice] = useState('');
   const [sessionSyncError, setSessionSyncError] = useState('');
   const [sessionConnecting, setSessionConnecting] = useState(false);
   const [appState, setAppState] = useState(AppState.currentState || 'active');
@@ -142,21 +174,31 @@ export default function App() {
   const lastClockCalibrationAttemptRef = useRef(0);
   const activeReceiverVibKeyRef = useRef(null);
   const prevIncomingSessionIdRef = useRef(null);
+  const prevIncomingSessionRef = useRef(null);
+  const prevOutgoingSessionRef = useRef(null);
+  const stopInFlightIdsRef = useRef(new Set());
   const nativeStartTriggeredKeyRef = useRef(null);
   const ackSentSessionRef = useRef('');
   const incomingSessionRef = useRef(null);
   const outgoingSessionRef = useRef(null);
+  const devicePushRegRef = useRef({
+    uid: null,
+    status: 'idle',
+    registeredToken: null,
+    inFlight: false,
+    lastAttemptAtMs: 0,
+    retryCount: 0,
+  });
+  const devicePushRetryTimerRef = useRef(null);
+  const ownPresenceSessionRef = useRef(null);
+  const friendsPresenceMgrRef = useRef(null);
 
   const [privacyMode, setPrivacyMode] = useState('all');
-  const [notificationPrefs, setNotificationPrefs] = useState({
-    customMessage: 'You received a touch!',
-    soundEnabled: true,
-    previewEnabled: true,
-    vibrationEnabled: true,
-    lockScreenVisibility: 'public',
-  });
+  const [notificationPrefs, setNotificationPrefs] = useState(
+    DEFAULT_NOTIFICATION_PREFS
+  );
 
-  const activeTheme = THEMES[themeId] || THEMES.ocean;
+  const activeTheme = THEMES[themeId] || THEMES[DEFAULT_THEME_ID];
   const currentRoute =
     routeStack.length > 0 ? routeStack[routeStack.length - 1] : null;
 
@@ -190,8 +232,27 @@ export default function App() {
         setSessionSyncError('');
         setSessionsLoaded(false);
         setConfirmedNativeSessionId('');
+        setNativeActiveIncoming(null);
+        setLocallyEndedSessions({});
+        setStopConfirmationNotice('');
+        setFocusedFriendRequestId('');
+        stopInFlightIdsRef.current.clear();
         prevIncomingSessionIdRef.current = null;
+        prevIncomingSessionRef.current = null;
+        prevOutgoingSessionRef.current = null;
         nativeStartTriggeredKeyRef.current = null;
+        if (devicePushRetryTimerRef.current) {
+          clearTimeout(devicePushRetryTimerRef.current);
+          devicePushRetryTimerRef.current = null;
+        }
+        devicePushRegRef.current = {
+          uid: nextUid,
+          status: 'idle',
+          registeredToken: null,
+          inFlight: false,
+          lastAttemptAtMs: 0,
+          retryCount: 0,
+        };
       }
       if (!firebaseUser) {
         if (prevUid) {
@@ -326,12 +387,257 @@ export default function App() {
     return acceptedFriends.filter((f) => selectedSet.has(f.uid));
   }, [acceptedFriends, selectedFriendUids]);
 
+  // Hydrate persisted user theme preference and automatically migrate any legacy
+  // non-Coastal preference to Coastal Neutral.
+  useEffect(() => {
+    if (authChecking) return undefined;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const userKey = user?.uid
+          ? `${THEME_PREF_STORAGE_KEY}:${user.uid}`
+          : null;
+        const [userSaved, globalSaved] = await Promise.all([
+          userKey ? AsyncStorage.getItem(userKey) : Promise.resolve(null),
+          AsyncStorage.getItem(THEME_PREF_STORAGE_KEY),
+        ]);
+        if (cancelled) return;
+
+        const userMigration = migrateSavedThemePreference(userSaved);
+        const globalMigration = migrateSavedThemePreference(globalSaved);
+        const migrations = [];
+        if (userKey && userMigration.migrated) {
+          migrations.push(AsyncStorage.setItem(userKey, userMigration.themeId));
+        }
+        if (globalMigration.migrated) {
+          migrations.push(
+            AsyncStorage.setItem(
+              THEME_PREF_STORAGE_KEY,
+              globalMigration.themeId
+            )
+          );
+        }
+        if (migrations.length > 0) {
+          await Promise.all(migrations).catch(() => {});
+        }
+        if (cancelled) return;
+
+        const resolved = resolvePreferredThemeId({
+          userSavedThemeId: userSaved,
+          loggedOutSavedThemeId: globalSaved,
+          isAuthenticated: Boolean(user?.uid),
+        });
+        setThemeId(resolved);
+      } catch {
+        // Keep safe Coastal fallback without failing startup
+        if (!cancelled) {
+          setThemeId(DEFAULT_THEME_ID);
+        }
+      } finally {
+        if (!cancelled) {
+          setThemeHydrated(true);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authChecking, user?.uid]);
+
+  const handleSelectTheme = useCallback(
+    (nextThemeId) => {
+      const cleanId = isValidThemeId(nextThemeId)
+        ? nextThemeId
+        : DEFAULT_THEME_ID;
+      setThemeId(cleanId);
+      const key = user?.uid
+        ? `${THEME_PREF_STORAGE_KEY}:${user.uid}`
+        : THEME_PREF_STORAGE_KEY;
+      AsyncStorage.setItem(key, cleanId).catch(() => {});
+    },
+    [user?.uid]
+  );
+
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       setAppState(nextState);
+      ownPresenceSessionRef.current?.updateAppState(nextState);
     });
     return () => sub.remove();
   }, []);
+
+  // Multi-device RTDB presence for current signed-in user (.info/connected + onDisconnect + AppState)
+  useEffect(() => {
+    if (
+      !user?.uid ||
+      !userProfile?.joDeId ||
+      signupInFlight ||
+      auth.currentUser?.uid !== user.uid
+    ) {
+      return undefined;
+    }
+
+    const session = createDevicePresenceSession({
+      uid: user.uid,
+      initialAppState: AppState.currentState || 'active',
+    });
+    ownPresenceSessionRef.current = session;
+
+    return () => {
+      if (ownPresenceSessionRef.current === session) {
+        ownPresenceSessionRef.current = null;
+      }
+      session.markOfflineAndStop().catch(() => {});
+    };
+  }, [user?.uid, userProfile?.joDeId, signupInFlight]);
+
+  // Real-time friend presence subscriptions + authorized RTDB friendLinks mirror
+  useEffect(() => {
+    if (
+      !user?.uid ||
+      !userProfile?.joDeId ||
+      signupInFlight ||
+      auth.currentUser?.uid !== user.uid
+    ) {
+      if (friendsPresenceMgrRef.current) {
+        friendsPresenceMgrRef.current.dispose();
+        friendsPresenceMgrRef.current = null;
+      }
+      setFriendPresenceMap({});
+      return undefined;
+    }
+
+    const mgr = createFriendsPresenceManager({
+      currentUid: user.uid,
+      onPresenceMapChange: (nextMap) => {
+        setFriendPresenceMap(nextMap);
+      },
+    });
+    friendsPresenceMgrRef.current = mgr;
+
+    return () => {
+      if (friendsPresenceMgrRef.current === mgr) {
+        friendsPresenceMgrRef.current = null;
+      }
+      mgr.dispose();
+      setFriendPresenceMap({});
+    };
+  }, [user?.uid, userProfile?.joDeId, signupInFlight]);
+
+  useEffect(() => {
+    if (
+      !user?.uid ||
+      !userProfile?.joDeId ||
+      signupInFlight ||
+      auth.currentUser?.uid !== user.uid
+    ) {
+      return;
+    }
+    syncPresenceFriendLinks(user.uid, acceptedFriends).catch(() => {});
+    friendsPresenceMgrRef.current?.syncFriends(acceptedFriends);
+  }, [user?.uid, userProfile?.joDeId, signupInFlight, acceptedFriends]);
+
+  const attemptDevicePushRegistration = useCallback(
+    async ({ overrideToken = null, force = false } = {}) => {
+      if (
+        !hasNativePushModule() ||
+        !user?.uid ||
+        !userProfile?.joDeId ||
+        signupInFlight ||
+        auth.currentUser?.uid !== user.uid
+      ) {
+        return { ok: false, skipped: true };
+      }
+
+      const check = evaluateDeviceRegistrationNeed({
+        uid: user.uid,
+        regState: devicePushRegRef.current,
+        overrideToken,
+        force,
+        nowMs: Date.now(),
+      });
+      if (!check.shouldAttempt) {
+        return { ok: false, skipped: true, reason: check.reason };
+      }
+
+      const targetUid = user.uid;
+      const workerBaseUrl = getWorkerBaseUrl();
+      devicePushRegRef.current = {
+        ...devicePushRegRef.current,
+        uid: targetUid,
+        inFlight: true,
+        lastAttemptAtMs: Date.now(),
+      };
+
+      try {
+        const res = await registerCurrentDeviceForPush({
+          firebaseUser: auth.currentUser,
+          overrideToken,
+          workerBaseUrl,
+        });
+        if (currentAuthUidRef.current !== targetUid) {
+          return { ok: false, skipped: true };
+        }
+
+        if (res?.ok) {
+          if (devicePushRetryTimerRef.current) {
+            clearTimeout(devicePushRetryTimerRef.current);
+            devicePushRetryTimerRef.current = null;
+          }
+          devicePushRegRef.current = {
+            uid: targetUid,
+            status: 'registered',
+            registeredToken:
+              res.fcmToken ||
+              overrideToken ||
+              devicePushRegRef.current.registeredToken,
+            inFlight: false,
+            lastAttemptAtMs: Date.now(),
+            retryCount: 0,
+          };
+          return res;
+        }
+
+        const canRetryLater =
+          res?.retryable || res?.reason === 'missing-fcm-token';
+        const prevCount =
+          devicePushRegRef.current.uid === targetUid
+            ? devicePushRegRef.current.retryCount
+            : 0;
+        devicePushRegRef.current = {
+          ...devicePushRegRef.current,
+          uid: targetUid,
+          status: 'failed',
+          inFlight: false,
+          retryCount: prevCount + 1,
+        };
+
+        const delayMs = canRetryLater ? getDeviceRetryDelayMs(prevCount) : null;
+        if (delayMs && !devicePushRetryTimerRef.current) {
+          devicePushRetryTimerRef.current = setTimeout(() => {
+            devicePushRetryTimerRef.current = null;
+            if (currentAuthUidRef.current === targetUid) {
+              attemptDevicePushRegistration();
+            }
+          }, delayMs);
+        }
+        return res;
+      } catch {
+        if (currentAuthUidRef.current === targetUid) {
+          devicePushRegRef.current = {
+            ...devicePushRegRef.current,
+            uid: targetUid,
+            status: 'failed',
+            inFlight: false,
+          };
+        }
+        return { ok: false, retryable: true };
+      }
+    },
+    [user?.uid, userProfile?.joDeId, signupInFlight]
+  );
 
   // Single deduplicated real-time listener for all touchSessions involving current user
   useEffect(() => {
@@ -358,6 +664,9 @@ export default function App() {
         setSessionsLoaded(true);
         setSessionSyncError('');
         setLastSessionsUpdatedAt(Date.now());
+        if (devicePushRegRef.current.status === 'failed') {
+          attemptDevicePushRegistration();
+        }
       },
       (error) => {
         setSessionsLoaded(true);
@@ -368,7 +677,13 @@ export default function App() {
     return () => {
       unsubSessions();
     };
-  }, [user?.uid, userProfile?.joDeId, signupInFlight, listenerGeneration]);
+  }, [
+    user?.uid,
+    userProfile?.joDeId,
+    signupInFlight,
+    listenerGeneration,
+    attemptDevicePushRegistration,
+  ]);
 
   // Calibrate server-to-device clock offset lazily if a non-ended session looks stale
   // under an uncalibrated local clock, preventing false drops when the device clock is ahead.
@@ -437,12 +752,131 @@ export default function App() {
     () =>
       selectRelevantTouchSessions(touchSessions, user?.uid, Date.now(), {
         clockOffsetMs: effectiveClockOffsetMs,
+        locallyEndedSessions,
       }),
-    [touchSessions, user?.uid, effectiveClockOffsetMs]
+    [touchSessions, user?.uid, effectiveClockOffsetMs, locallyEndedSessions]
   );
 
+  const effectiveIncomingSession = useMemo(
+    () =>
+      resolveActiveIncomingExperience({
+        firestoreIncomingSession: incomingSession,
+        nativeActiveSession: nativeActiveIncoming,
+        touchSessions,
+        locallyEndedSessions,
+        nowMs: Date.now(),
+        clockOffsetMs: effectiveClockOffsetMs,
+      }),
+    [
+      incomingSession,
+      nativeActiveIncoming,
+      touchSessions,
+      locallyEndedSessions,
+      effectiveClockOffsetMs,
+    ]
+  );
+
+  const activeIncomingSenderUsername = useMemo(() => {
+    if (!effectiveIncomingSession?.senderUid) return '';
+    const matched = acceptedFriends.find(
+      (f) => f.uid === effectiveIncomingSession.senderUid
+    );
+    return matched?.joDeId || '';
+  }, [acceptedFriends, effectiveIncomingSession?.senderUid]);
+
   outgoingSessionRef.current = outgoingSession;
-  incomingSessionRef.current = incomingSession;
+  incomingSessionRef.current = effectiveIncomingSession || incomingSession;
+
+  // Hydrate persisted notification customization preferences across app restarts
+  useEffect(() => {
+    let cancelled = false;
+    const userKey = user?.uid
+      ? `${NOTIFICATION_PREFS_STORAGE_KEY}:${user.uid}`
+      : NOTIFICATION_PREFS_STORAGE_KEY;
+
+    (async () => {
+      try {
+        let raw = await AsyncStorage.getItem(userKey);
+        if (!raw && user?.uid) {
+          raw = await AsyncStorage.getItem(NOTIFICATION_PREFS_STORAGE_KEY);
+        }
+        if (cancelled || !raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          setNotificationPrefs(normalizeNotificationPrefs(parsed));
+        }
+      } catch {
+        // Ignore storage read errors and retain safe normalized defaults
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
+
+  // Surface remote receiver STOP, decline, or 120-second expiry cleanly in confirmation banner
+  useEffect(() => {
+    const sid = outgoingSession?.sessionId;
+    if (
+      sid &&
+      outgoingSession?.status === 'active' &&
+      Array.isArray(outgoingSession?.activeReceiverUids) &&
+      outgoingSession.activeReceiverUids.length > 0
+    ) {
+      recordSenderActivationAck({
+        sessionId: sid,
+        observedUtcMs: Date.now(),
+        observedMonoMs: getMonotonicNowMs(),
+      });
+    }
+  }, [
+    outgoingSession?.sessionId,
+    outgoingSession?.status,
+    outgoingSession?.activeReceiverUids?.length,
+  ]);
+
+  useEffect(() => {
+    const prevOut = prevOutgoingSessionRef.current;
+    if (
+      prevOut?.sessionId &&
+      !outgoingSession &&
+      lastEndedOutgoing?.sessionId === prevOut.sessionId &&
+      !locallyEndedSessions[prevOut.sessionId]
+    ) {
+      setStopConfirmationNotice(
+        getStopConfirmationNotice({
+          stoppedByRole: lastEndedOutgoing.stoppedByRole,
+          actorRole: 'sender',
+        })
+      );
+    }
+    prevOutgoingSessionRef.current = outgoingSession || null;
+  }, [outgoingSession, lastEndedOutgoing, locallyEndedSessions]);
+
+  // Surface remote sender STOP or timeout cleanly when receiver's full-screen view dismisses
+  useEffect(() => {
+    const prevIn = prevIncomingSessionRef.current;
+    if (
+      prevIn?.sessionId &&
+      (!effectiveIncomingSession ||
+        effectiveIncomingSession.sessionId !== prevIn.sessionId) &&
+      !locallyEndedSessions[prevIn.sessionId]
+    ) {
+      const endedDoc = touchSessions.find(
+        (item) => (item?.sessionId || item?.id) === prevIn.sessionId
+      );
+      if (endedDoc?.status === 'ended') {
+        setStopConfirmationNotice(
+          getStopConfirmationNotice({
+            stoppedByRole: endedDoc.stoppedByRole,
+            actorRole: 'receiver',
+          })
+        );
+      }
+    }
+    prevIncomingSessionRef.current = effectiveIncomingSession || null;
+  }, [effectiveIncomingSession, touchSessions, locallyEndedSessions]);
 
   // Register FCM token, handle token rotation, and sync preferences to native Kotlin storage
   useEffect(() => {
@@ -451,34 +885,97 @@ export default function App() {
     }
 
     let cancelled = false;
-    const workerBaseUrl = getWorkerBaseUrl();
 
     (async () => {
       if (hasNativePushModule()) {
         await requestNotificationPermission();
         if (!cancelled && auth.currentUser?.uid === user.uid) {
-          await registerCurrentDeviceForPush({
-            firebaseUser: auth.currentUser,
-            workerBaseUrl,
-          });
+          await attemptDevicePushRegistration({ force: true });
         }
       }
     })();
 
+    const syncActiveNativeState = () => {
+      if (!hasNativePushModule()) return;
+      getActiveNativeSession()
+        .then((activeNative) => {
+          if (cancelled) return;
+          setNativeActiveIncoming(activeNative || null);
+          if (activeNative?.sessionId && activeNative?.vibratingConfirmed === true) {
+            setConfirmedNativeSessionId(activeNative.sessionId);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const handleNotificationTarget = (evt) => {
+      if (cancelled || !evt) return;
+      if (evt.navTarget === 'requests') {
+        setRouteStack([]);
+        setActiveTab('requests');
+        setFocusedFriendRequestId(evt.requestId || '');
+        Promise.all([
+          fetchFriendRequestsSnapshot(user.uid),
+          fetchFriendshipsSnapshot(user.uid),
+        ])
+          .then(([freshReqs, freshFriendships]) => {
+            if (!cancelled) {
+              setFriendRequests(freshReqs);
+              setFriendships(freshFriendships);
+              const now = Date.now();
+              setLastRequestsUpdatedAt(now);
+              setLastFriendsUpdatedAt(now);
+            }
+          })
+          .catch(() => {});
+      } else if (evt.navTarget === 'touch' || evt.sessionId) {
+        setRouteStack([]);
+        setActiveTab('touch');
+        syncActiveNativeState();
+        fetchTouchSessionsSnapshot(user.uid)
+          .then((items) => {
+            if (!cancelled) {
+              setTouchSessions(items);
+              setSessionsLoaded(true);
+              setLastSessionsUpdatedAt(Date.now());
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    syncActiveNativeState();
+    getInitialNotificationLaunch().then(handleNotificationTarget).catch(() => {});
+
     const unsubNative = subscribeToNativePushEvents({
       onTokenRefresh: (newToken) => {
         if (!cancelled && auth.currentUser?.uid === user.uid && newToken) {
-          registerCurrentDeviceForPush({
-            firebaseUser: auth.currentUser,
-            overrideToken: newToken,
-            workerBaseUrl,
-          }).catch(() => {});
+          attemptDevicePushRegistration({ overrideToken: newToken }).catch(
+            () => {}
+          );
         }
       },
+      onNotificationOpened: handleNotificationTarget,
       onNativeSessionChanged: (evt) => {
         if (cancelled || !evt?.sessionId) return;
-        if (evt.status === 'active' && evt.vibratingConfirmed === true) {
-          setConfirmedNativeSessionId(evt.sessionId);
+        if (evt.status === 'active') {
+          setNativeActiveIncoming((prev) => ({
+            ...(prev || {}),
+            sessionId: evt.sessionId,
+            senderUid: evt.senderUid || prev?.senderUid || '',
+            senderDisplayName:
+              evt.senderDisplayName || prev?.senderDisplayName || '',
+            customMessage: evt.customMessage || prev?.customMessage || '',
+            rhythmId: evt.rhythmId || prev?.rhythmId || 'steady',
+            senderIdentityVisible:
+              evt.senderIdentityVisible !== undefined
+                ? evt.senderIdentityVisible
+                : prev?.senderIdentityVisible,
+            vibratingConfirmed: evt.vibratingConfirmed === true,
+          }));
+          if (evt.vibratingConfirmed === true) {
+            setConfirmedNativeSessionId(evt.sessionId);
+          }
         } else if (
           evt.status === 'ended' ||
           evt.status === 'verify_denied' ||
@@ -489,6 +986,15 @@ export default function App() {
           setConfirmedNativeSessionId((prev) =>
             prev === evt.sessionId ? '' : prev
           );
+          if (
+            evt.status === 'ended' ||
+            evt.status === 'verify_denied' ||
+            evt.status === 'verify_failed'
+          ) {
+            setNativeActiveIncoming((prev) =>
+              prev?.sessionId === evt.sessionId ? null : prev
+            );
+          }
           if (evt.status === 'ended' || evt.status === 'verify_failed') {
             nativeStartTriggeredKeyRef.current = null;
           }
@@ -513,8 +1019,46 @@ export default function App() {
     return () => {
       cancelled = true;
       unsubNative();
+      if (devicePushRetryTimerRef.current) {
+        clearTimeout(devicePushRetryTimerRef.current);
+        devicePushRetryTimerRef.current = null;
+      }
     };
-  }, [user?.uid, userProfile?.joDeId, signupInFlight]);
+  }, [user?.uid, userProfile?.joDeId, signupInFlight, attemptDevicePushRegistration]);
+
+  useEffect(() => {
+    if (
+      appState !== 'active' ||
+      !user?.uid ||
+      !userProfile?.joDeId ||
+      signupInFlight ||
+      !hasNativePushModule()
+    ) {
+      return undefined;
+    }
+    if (devicePushRegRef.current.status !== 'registered') {
+      attemptDevicePushRegistration();
+    }
+    let cancelled = false;
+    getActiveNativeSession()
+      .then((activeNative) => {
+        if (cancelled) return;
+        setNativeActiveIncoming(activeNative || null);
+        if (activeNative?.sessionId && activeNative?.vibratingConfirmed === true) {
+          setConfirmedNativeSessionId(activeNative.sessionId);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    appState,
+    user?.uid,
+    userProfile?.joDeId,
+    signupInFlight,
+    attemptDevicePushRegistration,
+  ]);
 
   useEffect(() => {
     syncNativeNotificationPreferences(
@@ -813,7 +1357,11 @@ export default function App() {
             };
           }
 
+          const tapUtcMs = Date.now();
+          const tapMonoMs = getMonotonicNowMs();
+
           setSessionSyncError('');
+          setStopConfirmationNotice('');
           setSessionConnecting(true);
           try {
             const created = await createRemoteWaveSession({
@@ -826,6 +1374,10 @@ export default function App() {
               rhythmId,
               intensityId,
               signal,
+              diagnosticContext: {
+                tapUtcMs,
+                tapMonoMs,
+              },
             });
             if (!isCurrent()) {
               return { ok: false, skipped: true };
@@ -886,11 +1438,29 @@ export default function App() {
   const handleStopOutgoingSession = useCallback(
     async (stoppedByRole = 'sender') => {
       const current = outgoingSessionRef.current;
-      if (!current?.sessionId || !user?.uid) return { ok: true };
+      const sid = current?.sessionId;
+      if (!sid || !user?.uid) return { ok: true };
+      if (stopInFlightIdsRef.current.has(sid)) {
+        return { ok: true, deduplicated: true };
+      }
+      stopInFlightIdsRef.current.add(sid);
+
+      // Update sender state immediately before awaiting backend STOP
+      setLocallyEndedSessions((prev) => ({
+        ...prev,
+        [sid]: {
+          stoppedByRole,
+          endedAtMs: Date.now() + effectiveClockOffsetMs,
+        },
+      }));
       setSessionSyncError('');
+      setStopConfirmationNotice(
+        getStopConfirmationNotice({ stoppedByRole, actorRole: 'sender' })
+      );
+
       try {
         await stopRemoteWaveSession({
-          sessionId: current.sessionId,
+          sessionId: sid,
           actorUid: user.uid,
           stoppedByRole,
         });
@@ -898,26 +1468,52 @@ export default function App() {
       } catch (error) {
         const msg = mapSessionError(error);
         setSessionSyncError(msg);
+        setStopConfirmationNotice(
+          getStopConfirmationNotice({ errorReason: 'network' })
+        );
         return { ok: false, message: msg };
+      } finally {
+        stopInFlightIdsRef.current.delete(sid);
       }
     },
-    [user?.uid]
+    [user?.uid, effectiveClockOffsetMs]
   );
 
   const handleStopIncomingSession = useCallback(
     async (stoppedByRole = 'receiver') => {
+      // Immediately cancel JS and native vibration synchronously
       stopContinuousVibration();
       activeReceiverVibKeyRef.current = null;
-      const current = incomingSessionRef.current;
       nativeStartTriggeredKeyRef.current = null;
       setConfirmedNativeSessionId('');
-      if (current?.sessionId) {
-        stopRemoteNativeVibration(current.sessionId).catch(() => {});
+
+      const current = incomingSessionRef.current;
+      const sid = current?.sessionId;
+      setNativeActiveIncoming(null);
+      if (sid) {
+        setLocallyEndedSessions((prev) => ({
+          ...prev,
+          [sid]: {
+            stoppedByRole,
+            endedAtMs: Date.now() + effectiveClockOffsetMs,
+          },
+        }));
+        stopRemoteNativeVibration(sid).catch(() => {});
       }
-      if (!current?.sessionId || !user?.uid) return { ok: true };
+
+      setStopConfirmationNotice(
+        getStopConfirmationNotice({ stoppedByRole, actorRole: 'receiver' })
+      );
+
+      if (!sid || !user?.uid) return { ok: true };
+      if (stopInFlightIdsRef.current.has(sid)) {
+        return { ok: true, deduplicated: true };
+      }
+      stopInFlightIdsRef.current.add(sid);
+
       try {
         await stopRemoteWaveSession({
-          sessionId: current.sessionId,
+          sessionId: sid,
           actorUid: user.uid,
           stoppedByRole,
         });
@@ -925,10 +1521,15 @@ export default function App() {
       } catch (error) {
         const msg = mapSessionError(error);
         setSessionSyncError(msg);
+        setStopConfirmationNotice(
+          getStopConfirmationNotice({ errorReason: 'network' })
+        );
         return { ok: false, message: msg };
+      } finally {
+        stopInFlightIdsRef.current.delete(sid);
       }
     },
-    [user?.uid]
+    [user?.uid, effectiveClockOffsetMs]
   );
 
   const handleBeforeSignup = useCallback(({ fullName, desiredJoDeId }) => {
@@ -985,6 +1586,7 @@ export default function App() {
   const performSignOut = useCallback(async () => {
     stopContinuousVibration();
     try {
+      await ownPresenceSessionRef.current?.markOfflineAndStop().catch(() => {});
       await unregisterDeviceOnSignOut({
         firebaseUser: auth.currentUser,
         workerBaseUrl: getWorkerBaseUrl(),
@@ -1038,9 +1640,27 @@ export default function App() {
     setActiveTab(tabId);
   }, []);
 
-  const updateNotificationPrefs = useCallback((patch) => {
-    setNotificationPrefs((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const saveNotificationPrefs = useCallback(
+    async (nextPrefs) => {
+      const normalized = normalizeNotificationPrefs(nextPrefs);
+      setNotificationPrefs(normalized);
+      const targets = [NOTIFICATION_PREFS_STORAGE_KEY];
+      if (user?.uid) {
+        targets.push(`${NOTIFICATION_PREFS_STORAGE_KEY}:${user.uid}`);
+      }
+      await Promise.all(
+        targets.map((key) =>
+          AsyncStorage.setItem(key, JSON.stringify(normalized)).catch(() => {})
+        )
+      );
+      await syncNativeNotificationPreferences(
+        normalized,
+        effectiveClockOffsetMs
+      ).catch(() => {});
+      return normalized;
+    },
+    [user?.uid, effectiveClockOffsetMs]
+  );
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener(
@@ -1054,6 +1674,9 @@ export default function App() {
           return false;
         }
         if (!userProfile?.joDeId) {
+          return false;
+        }
+        if (effectiveIncomingSession) {
           return false;
         }
         if (routeStack.length > 0) {
@@ -1073,6 +1696,7 @@ export default function App() {
     user,
     signupInFlight,
     userProfile?.joDeId,
+    effectiveIncomingSession,
     authScreen,
     routeStack.length,
     activeTab,
@@ -1103,6 +1727,7 @@ export default function App() {
           <RecipientSelectionScreen
             themeId={themeId}
             friends={acceptedFriends}
+            friendPresenceMap={friendPresenceMap}
             selectedFriendUids={selectedFriendUids}
             loading={friendsInitialLoading}
             refreshing={refreshingFriends}
@@ -1126,7 +1751,7 @@ export default function App() {
             initialRhythmId={currentRoute.params?.rhythmId}
             outgoingSession={outgoingSession}
             lastEndedOutgoing={lastEndedOutgoing}
-            incomingSession={incomingSession}
+            incomingSession={effectiveIncomingSession}
             isConnecting={sessionConnecting}
             sessionSyncError={sessionSyncError}
             refreshing={refreshingSessions}
@@ -1179,7 +1804,7 @@ export default function App() {
           <NotificationCustomizationScreen
             themeId={themeId}
             notificationPrefs={notificationPrefs}
-            onUpdatePrefs={updateNotificationPrefs}
+            onSavePrefs={saveNotificationPrefs}
             onBack={popRoute}
           />
         );
@@ -1199,7 +1824,7 @@ export default function App() {
         return (
           <ThemeSelectionScreen
             themeId={themeId}
-            onSelectTheme={setThemeId}
+            onSelectTheme={handleSelectTheme}
             onBack={popRoute}
           />
         );
@@ -1217,6 +1842,7 @@ export default function App() {
             themeId={themeId}
             currentUid={user?.uid}
             friends={acceptedFriends}
+            friendPresenceMap={friendPresenceMap}
             loading={friendsInitialLoading}
             refreshing={refreshingFriends}
             lastUpdatedAt={lastFriendsUpdatedAt}
@@ -1236,6 +1862,10 @@ export default function App() {
             currentUid={user?.uid}
             incomingRequests={incomingRequests}
             sentRequests={sentRequests}
+            friendRequests={friendRequests}
+            friendships={friendships}
+            focusedRequestId={focusedFriendRequestId}
+            onClearFocusedRequest={() => setFocusedFriendRequestId('')}
             loading={friendsInitialLoading}
             refreshing={refreshingRequests}
             lastUpdatedAt={lastRequestsUpdatedAt}
@@ -1258,6 +1888,7 @@ export default function App() {
             onOpenNotifications={() => pushRoute('notifications')}
             onOpenPrivacy={() => pushRoute('privacy')}
             onOpenSettings={() => pushRoute('settings')}
+            onRequestPermission={requestNotificationPermission}
             onSignOut={handleRequestSignOut}
           />
         );
@@ -1267,13 +1898,23 @@ export default function App() {
         return (
           <HomeScreen
             themeId={themeId}
+            user={user}
+            userProfile={userProfile}
+            friends={acceptedFriends}
+            friendPresenceMap={friendPresenceMap}
             selectedFriends={selectedFriends}
             outgoingSession={outgoingSession}
             lastEndedOutgoing={lastEndedOutgoing}
+            stopConfirmationNotice={stopConfirmationNotice}
+            onDismissStopNotice={() => setStopConfirmationNotice('')}
             isConnecting={sessionConnecting}
             refreshing={refreshingSessions}
+            isVisible={
+              activeTab === 'touch' && !currentRoute && !effectiveIncomingSession
+            }
             onRefresh={handleRefreshSessions}
             sessionSyncError={sessionSyncError}
+            onToggleFriendSelection={handleToggleFriendSelection}
             onStartRemoteSession={handleStartRemoteSession}
             onUpdateRemoteRhythm={handleUpdateRemoteRhythm}
             onStopOutgoingSession={handleStopOutgoingSession}
@@ -1285,7 +1926,7 @@ export default function App() {
     }
   };
 
-  if (authChecking) {
+  if (authChecking || !themeHydrated) {
     return (
       <View style={[styles.container, { backgroundColor: activeTheme.bgBase }]}>
         <StatusBar style={activeTheme.statusBarStyle} />
@@ -1309,7 +1950,6 @@ export default function App() {
         ) : (
           <LoginScreen
             themeId={themeId}
-            onCycleTheme={setThemeId}
             onNavigateToSignup={() => setAuthScreen('signup')}
           />
         )}
@@ -1349,24 +1989,28 @@ export default function App() {
     );
   }
 
+  if (effectiveIncomingSession) {
+    return (
+      <View style={[styles.container, { backgroundColor: activeTheme.bgBase }]}>
+        <StatusBar style={activeTheme.statusBarStyle} />
+        <IncomingTouchScreen
+          themeId={themeId}
+          session={effectiveIncomingSession}
+          senderUsername={activeIncomingSenderUsername}
+          vibrationEnabled={notificationPrefs.vibrationEnabled !== false}
+          clockOffsetMs={effectiveClockOffsetMs}
+          onStop={() => handleStopIncomingSession('receiver')}
+        />
+      </View>
+    );
+  }
+
   return (
     <View style={[styles.container, { backgroundColor: activeTheme.bgBase }]}>
       <StatusBar style={activeTheme.statusBarStyle} />
       <View style={styles.screenArea}>
         {currentRoute ? renderSubScreen() : renderTabScreen()}
       </View>
-      {incomingSession ? (
-        <IncomingWaveBanner
-          theme={activeTheme}
-          session={incomingSession}
-          vibrationPausedReason={
-            notificationPrefs.vibrationEnabled === false
-              ? 'Vibration disabled in settings'
-              : ''
-          }
-          onStop={() => handleStopIncomingSession('receiver')}
-        />
-      ) : null}
       {!currentRoute ? (
         <BottomTabBar
           activeTab={activeTab}

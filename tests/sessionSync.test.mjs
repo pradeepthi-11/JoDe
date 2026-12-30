@@ -1,18 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildIncomingTouchViewState,
   buildParticipantIds,
+  buildSenderDiagnosticSummary,
   canAcknowledgeIncomingVibration,
   canStartNewOutgoingSession,
   computeClockOffsetMs,
+  computeDurationMs,
+  computeUtcDeltaMs,
   decideNativeStopSessionId,
+  evaluateDeviceRegistrationNeed,
   executeWorkerFetch,
+  formatDiagnosticMs,
+  formatElapsedClock,
+  formatRecipientsLabel,
+  getDeviceRetryDelayMs,
   getReceiverVibrationKey,
   getSenderConnectionState,
+  getStopConfirmationNotice,
+  getTimestampMs,
   invalidateRequestLifecycle,
   isRemoteSessionStale,
   MAX_SESSION_RECIPIENTS,
   needsServerClockCalibration,
+  resolveActiveIncomingExperience,
   runWithInFlightMutex,
   selectRelevantTouchSessions,
   SESSION_SAFETY_TIMEOUT_MS,
@@ -21,10 +33,32 @@ import {
 } from '../src/utils/sessionRules.js';
 import { buildPairId } from '../src/utils/friendRules.js';
 import {
+  formatHomeFriendsSummary,
+  getProfileInitials,
+  MAX_HOME_FRIENDS,
+  resolveBackdropMode,
+  selectHomePreviewFriends,
+} from '../src/utils/homeViewRules.js';
+import {
   DEFAULT_BACKEND_URL,
   getWorkerBaseUrl,
   isWorkerPushConfigured,
 } from '../src/constants/appConfig.js';
+import {
+  areNotificationPrefsEqual,
+  DEFAULT_NOTIFICATION_PREFS,
+  LEGACY_NOTIFICATION_CHANNEL_ID,
+  normalizeAndroidNotificationState,
+  normalizeNotificationPrefs,
+  NOTIFICATION_CATEGORIES,
+  resolveRemoteTouchVibrationPlan,
+} from '../src/utils/notificationChannelRules.js';
+import {
+  FLOATING_OVERLAY_COPY,
+  normalizeOverlayCapabilityState,
+  OVERLAY_PERMISSION_STATES,
+  resolveOverlayActionBehavior,
+} from '../src/utils/overlayRules.js';
 
 /**
  * Simulates Firestore touchSessions + friendships rules and separate Phone A (sender)
@@ -969,4 +1003,825 @@ test('Phase 1 lifecycle: launch never sends empty native stop, foreground trigge
     }),
     true
   );
+});
+
+test('Android notification channels: visible UI shows only Incoming Touches & Friend Requests while hiding internal Background Service', () => {
+  assert.deepEqual(
+    NOTIFICATION_CATEGORIES.map((c) => c.id),
+    [
+      'incoming_touches',
+      'friend_requests',
+    ]
+  );
+  assert.equal(LEGACY_NOTIFICATION_CHANNEL_ID, 'jode_touch_wave');
+  const incomingDefault = NOTIFICATION_CATEGORIES.find((c) => c.id === 'incoming_touches');
+  assert.equal(incomingDefault?.defaultLockscreenVisibilityLabel, 'Hide sensitive');
+
+  // External OS settings across visible categories + internal background_service filtered from UI
+  const refreshedState = normalizeAndroidNotificationState(
+    {
+      permissionStatus: 'granted',
+      notificationsEnabled: true,
+      androidApiLevel: 34,
+      deviceManufacturer: 'samsung',
+      supportsChannels: true,
+      channels: [
+        {
+          id: 'incoming_touches',
+          name: 'Incoming Touches',
+          enabled: true,
+          importance: 4,
+          importanceLabel: 'High (Pop on screen)',
+          vibrationEnabled: false, // Incoming Touches vibration disabled externally
+          soundEnabled: false, // Incoming Touches sound disabled externally
+          lockscreenVisibilityLabel: 'Hide sensitive',
+        },
+        {
+          id: 'friend_requests',
+          name: 'Friend Requests',
+          enabled: false, // Friend Requests disabled
+          importance: 0,
+          importanceLabel: 'Blocked',
+          vibrationEnabled: false,
+          soundEnabled: false,
+        },
+        {
+          id: 'background_service',
+          name: 'Background Service',
+          enabled: true,
+          importance: 2,
+          importanceLabel: 'Low (Silent)',
+          vibrationEnabled: false,
+          soundEnabled: false,
+        },
+      ],
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+
+  const byId = Object.fromEntries(refreshedState.categories.map((c) => [c.id, c]));
+  assert.equal(refreshedState.categories.length, 2);
+  assert.equal(refreshedState.permissionStatus, 'granted');
+  assert.equal(refreshedState.notificationsEnabled, true);
+  assert.equal(refreshedState.isSamsungDevice, true);
+  assert.equal(byId.incoming_touches.enabled, true);
+  assert.equal(byId.incoming_touches.vibrationEnabled, false);
+  assert.equal(byId.incoming_touches.soundEnabled, false);
+  assert.equal(byId.friend_requests.enabled, false);
+  assert.equal(byId.background_service, undefined);
+
+  // 8-9: Notification permission denied or app notifications disabled disables all channels in UI status
+  const permDenied = normalizeAndroidNotificationState(
+    {
+      permissionStatus: 'denied',
+      notificationsEnabled: false,
+      channels: [
+        {
+          id: 'incoming_touches',
+          enabled: true,
+          importance: 4,
+          vibrationEnabled: true,
+          soundEnabled: true,
+        },
+      ],
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+  assert.equal(permDenied.permissionStatus, 'denied');
+  assert.equal(permDenied.notificationsEnabled, false);
+  assert.equal(
+    permDenied.categories.every((c) => c.enabled === false),
+    true
+  );
+
+  // 12: Remote session vibration remains functional when Android notification-channel vibration is disabled
+  const planChannelMuted = resolveRemoteTouchVibrationPlan({
+    remoteVibrationEnabled: true,
+    incomingTouchesChannel: byId.incoming_touches, // channel vibrationEnabled === false
+  });
+  assert.equal(planChannelMuted.shouldRunRemoteVibrationEngine, true);
+  assert.equal(planChannelMuted.blockedByChannelVibrationOff, false);
+  assert.equal(planChannelMuted.shouldStillHandleAndShowSession, true);
+
+  // When user disables JoDe remote vibration, incoming sessions still handle & show without vibrating
+  const planRemoteDisabled = resolveRemoteTouchVibrationPlan({
+    remoteVibrationEnabled: false,
+    incomingTouchesChannel: { id: 'incoming_touches', vibrationEnabled: true },
+  });
+  assert.equal(planRemoteDisabled.shouldRunRemoteVibrationEngine, false);
+  assert.equal(planRemoteDisabled.shouldStillHandleAndShowSession, true);
+});
+
+test('resolveActiveIncomingExperience opens native active incoming immediately and blocks tombstoned or stale sessions', () => {
+  const now = 1_700_000_050_000;
+  const freshNative = {
+    sessionId: 'sess_native_open_1',
+    status: 'active',
+    senderUid: 'friend_1',
+    senderDisplayName: 'Maya',
+    customMessage: 'Hey there',
+    rhythmId: 'pulse',
+    senderIdentityVisible: true,
+    expiresAtMs: now + 110_000,
+  };
+
+  // 1. Cold/warm launch or notification tap before Firestore listener delivers docs
+  const beforeFirestore = resolveActiveIncomingExperience({
+    firestoreIncomingSession: null,
+    nativeActiveSession: freshNative,
+    touchSessions: [],
+    locallyEndedSessions: {},
+    nowMs: now,
+  });
+  assert.equal(beforeFirestore?.sessionId, 'sess_native_open_1');
+  assert.equal(beforeFirestore?.senderDisplayName, 'Maya');
+  assert.equal(beforeFirestore?.rhythmId, 'pulse');
+  assert.equal(beforeFirestore?.isNativeHydrated, true);
+
+  // 2. Local STOP tombstone immediately dismisses full-screen UI before network completes
+  const afterLocalStop = resolveActiveIncomingExperience({
+    firestoreIncomingSession: { ...freshNative, id: 'sess_native_open_1', createdAt: now - 10_000 },
+    nativeActiveSession: freshNative,
+    touchSessions: [{ ...freshNative, id: 'sess_native_open_1', createdAt: now - 10_000 }],
+    locallyEndedSessions: {
+      sess_native_open_1: { stoppedByRole: 'receiver', endedAtMs: now },
+    },
+    nowMs: now,
+  });
+  assert.equal(afterLocalStop, null);
+
+  // 3. Firestore session marked ended prevents stale native fallback resurrection
+  const afterRemoteEnd = resolveActiveIncomingExperience({
+    firestoreIncomingSession: null,
+    nativeActiveSession: freshNative,
+    touchSessions: [
+      {
+        sessionId: 'sess_native_open_1',
+        status: 'ended',
+        stoppedByRole: 'sender',
+      },
+    ],
+    locallyEndedSessions: {},
+    nowMs: now,
+  });
+  assert.equal(afterRemoteEnd, null);
+
+  // 4. Expired (>120s) native session does not reopen
+  const expiredNative = resolveActiveIncomingExperience({
+    firestoreIncomingSession: null,
+    nativeActiveSession: {
+      ...freshNative,
+      sessionId: 'sess_expired_native',
+      expiresAtMs: now - 10_000,
+    },
+    touchSessions: [],
+    locallyEndedSessions: {},
+    nowMs: now,
+  });
+  assert.equal(expiredNative, null);
+
+  // 5. Tombstone on old session does not block a brand-new incoming session
+  const newerSession = resolveActiveIncomingExperience({
+    firestoreIncomingSession: {
+      id: 'sess_new_2',
+      sessionId: 'sess_new_2',
+      senderUid: 'friend_1',
+      senderDisplayName: 'Maya',
+      rhythmId: 'rapid',
+      status: 'active',
+      createdAt: now - 1000,
+    },
+    nativeActiveSession: null,
+    touchSessions: [],
+    locallyEndedSessions: {
+      sess_native_open_1: { stoppedByRole: 'receiver', endedAtMs: now - 5000 },
+    },
+    nowMs: now,
+  });
+  assert.equal(newerSession?.sessionId, 'sess_new_2');
+});
+
+test('selectRelevantTouchSessions hides locally ended outgoing and incoming sessions immediately', () => {
+  const now = 1_700_000_100_000;
+  const sessions = [
+    {
+      id: 'sess_out_1',
+      sessionId: 'sess_out_1',
+      senderUid: 'user_a',
+      receiverUids: ['user_b'],
+      participantIds: ['user_a', 'user_b'],
+      status: 'active',
+      createdAt: now - 4000,
+      updatedAt: now - 2000,
+    },
+    {
+      id: 'sess_in_1',
+      sessionId: 'sess_in_1',
+      senderUid: 'user_b',
+      receiverUids: ['user_a'],
+      participantIds: ['user_b', 'user_a'],
+      status: 'active',
+      createdAt: now - 3000,
+      updatedAt: now - 1000,
+    },
+  ];
+
+  const activeSelection = selectRelevantTouchSessions(sessions, 'user_a', now);
+  assert.equal(activeSelection.outgoingSession?.sessionId, 'sess_out_1');
+  assert.equal(activeSelection.incomingSession?.sessionId, 'sess_in_1');
+
+  const stoppedSelection = selectRelevantTouchSessions(sessions, 'user_a', now, {
+    locallyEndedSessions: {
+      sess_out_1: { stoppedByRole: 'sender', endedAtMs: now },
+      sess_in_1: { stoppedByRole: 'receiver', endedAtMs: now },
+    },
+  });
+  assert.equal(stoppedSelection.outgoingSession, null);
+  assert.equal(stoppedSelection.incomingSession, null);
+  assert.equal(stoppedSelection.lastEndedOutgoing?.sessionId, 'sess_out_1');
+});
+
+test('getStopConfirmationNotice maps accurate stop and expiration messages', () => {
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'sender', actorRole: 'sender' }),
+    'Session stopped by you'
+  );
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'receiver', actorRole: 'receiver' }),
+    'Stopped by you'
+  );
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'sender', actorRole: 'receiver' }),
+    'Stopped by sender'
+  );
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'receiver', actorRole: 'sender' }),
+    'Stopped by receiver'
+  );
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'declined' }),
+    'Declined by receiver'
+  );
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'timeout' }),
+    'Session expired after 120 seconds'
+  );
+  assert.match(
+    getStopConfirmationNotice({ errorReason: 'network' }),
+    /stopped locally/i
+  );
+});
+
+test('notification preferences normalize, detect unsaved edits, and preserve Save/Reset state', () => {
+  assert.equal(DEFAULT_NOTIFICATION_PREFS.lockScreenVisibility, 'private');
+  assert.equal(DEFAULT_NOTIFICATION_PREFS.previewEnabled, true);
+
+  const normalized = normalizeNotificationPrefs({
+    customMessage: 'Hello wave!',
+    previewEnabled: false,
+    vibrationEnabled: true,
+    lockScreenVisibility: 'secret',
+  });
+  assert.equal(normalized.customMessage, 'Hello wave!');
+  assert.equal(normalized.previewEnabled, false);
+  assert.equal(normalized.vibrationEnabled, true);
+  assert.equal(normalized.lockScreenVisibility, 'secret');
+
+  // Empty custom message falls back safely; invalid visibility falls back to default
+  const fallback = normalizeNotificationPrefs({
+    customMessage: '',
+    lockScreenVisibility: 'invalid',
+  });
+  assert.equal(fallback.customMessage, DEFAULT_NOTIFICATION_PREFS.customMessage);
+  assert.equal(
+    fallback.lockScreenVisibility,
+    DEFAULT_NOTIFICATION_PREFS.lockScreenVisibility
+  );
+
+  // Equality check for Unsaved indicator & Done navigation prompt
+  assert.equal(areNotificationPrefsEqual(normalized, { ...normalized }), true);
+  assert.equal(
+    areNotificationPrefsEqual(normalized, { ...normalized, previewEnabled: true }),
+    false
+  );
+
+  // Round-trip persistence check (JSON stringify/parse used with AsyncStorage)
+  const roundTripped = normalizeNotificationPrefs(
+    JSON.parse(JSON.stringify(normalized))
+  );
+  assert.equal(areNotificationPrefsEqual(normalized, roundTripped), true);
+});
+
+test('formatRecipientsLabel handles empty, invalid, single, and multi-friend selections safely', () => {
+  assert.equal(formatRecipientsLabel(), '0 friends selected');
+  assert.equal(formatRecipientsLabel(null), '0 friends selected');
+  assert.equal(formatRecipientsLabel([]), '0 friends selected');
+  assert.equal(formatRecipientsLabel([null, undefined]), '0 friends selected');
+
+  assert.equal(
+    formatRecipientsLabel([{ uid: 'u1', displayName: 'Maya', joDeId: 'maya_wave' }]),
+    'Maya (@maya_wave)'
+  );
+  assert.equal(
+    formatRecipientsLabel([{ uid: 'u1', displayName: 'Maya' }]),
+    'Maya'
+  );
+  assert.equal(
+    formatRecipientsLabel([{ uid: 'u1', joDeId: 'maya_wave' }]),
+    '@maya_wave'
+  );
+  assert.equal(
+    formatRecipientsLabel([{ uid: 'u1' }]),
+    '1 friend selected'
+  );
+
+  assert.equal(
+    formatRecipientsLabel([
+      { uid: 'u1', displayName: 'Maya', joDeId: 'maya_wave' },
+      { uid: 'u2', displayName: 'Arjun', joDeId: 'arjun_k' },
+    ]),
+    '2 friends (@maya_wave, @arjun_k)'
+  );
+  assert.equal(
+    formatRecipientsLabel([
+      { uid: 'u1', displayName: 'Maya', joDeId: 'maya_wave' },
+      { uid: 'u2', displayName: 'Arjun', joDeId: 'arjun_k' },
+      { uid: 'u3', displayName: 'Nina', joDeId: 'nina_9' },
+    ]),
+    '3 friends (@maya_wave, @arjun_k, ...)'
+  );
+  assert.equal(
+    formatRecipientsLabel([{ uid: 'u1' }, { uid: 'u2' }]),
+    '2 friends selected'
+  );
+});
+
+test('evaluateDeviceRegistrationNeed deduplicates calls and permits retries on failure or token change', () => {
+  const baseNow = 1_765_920_000_000;
+
+  assert.equal(
+    evaluateDeviceRegistrationNeed({ uid: null, regState: null }).shouldAttempt,
+    false
+  );
+
+  // Initial sign-in triggers registration
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: { uid: 'u1', status: 'idle', inFlight: false, lastAttemptAtMs: 0 },
+      nowMs: baseNow,
+    }),
+    { shouldAttempt: true, reason: 'initial' }
+  );
+
+  // Concurrent in-flight request is blocked
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: { uid: 'u1', status: 'idle', inFlight: true, lastAttemptAtMs: baseNow },
+      nowMs: baseNow + 100,
+    }),
+    { shouldAttempt: false, reason: 'in-flight' }
+  );
+
+  // Already registered device skips redundant foreground calls
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: {
+        uid: 'u1',
+        status: 'registered',
+        registeredToken: 'tok_a',
+        inFlight: false,
+        lastAttemptAtMs: baseNow,
+      },
+      nowMs: baseNow + 60_000,
+    }),
+    { shouldAttempt: false, reason: 'already-registered' }
+  );
+
+  // Same refreshed token is ignored; rotated token triggers re-registration
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: {
+        uid: 'u1',
+        status: 'registered',
+        registeredToken: 'tok_a',
+        inFlight: false,
+        lastAttemptAtMs: baseNow,
+      },
+      overrideToken: 'tok_a',
+      nowMs: baseNow + 1000,
+    }),
+    { shouldAttempt: false, reason: 'token-unchanged' }
+  );
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: {
+        uid: 'u1',
+        status: 'registered',
+        registeredToken: 'tok_a',
+        inFlight: false,
+        lastAttemptAtMs: baseNow,
+      },
+      overrideToken: 'tok_b',
+      nowMs: baseNow + 1000,
+    }),
+    { shouldAttempt: true, reason: 'token-refresh' }
+  );
+
+  // Cooldown prevents tight retry loops, then retries cleanly after cooldown
+  const failedState = {
+    uid: 'u1',
+    status: 'failed',
+    inFlight: false,
+    lastAttemptAtMs: baseNow,
+  };
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: failedState,
+      nowMs: baseNow + 3000,
+    }),
+    { shouldAttempt: false, reason: 'cooldown' }
+  );
+  assert.deepEqual(
+    evaluateDeviceRegistrationNeed({
+      uid: 'u1',
+      regState: failedState,
+      nowMs: baseNow + 9000,
+    }),
+    { shouldAttempt: true, reason: 'retry-after-failure' }
+  );
+
+  // Bounded backoff delays
+  assert.equal(getDeviceRetryDelayMs(0), 10000);
+  assert.equal(getDeviceRetryDelayMs(1), 25000);
+  assert.equal(getDeviceRetryDelayMs(2), null);
+});
+
+test('getTimestampMs and formatElapsedClock handle Firestore, ISO, and invalid inputs safely', () => {
+  const createdMs = 1_770_000_000_000;
+  assert.equal(getTimestampMs({ toMillis: () => createdMs }), createdMs);
+  assert.equal(getTimestampMs({ seconds: 1_770_000_000, nanoseconds: 0 }), createdMs);
+  assert.equal(getTimestampMs(createdMs), createdMs);
+  assert.equal(getTimestampMs(null), null);
+  assert.equal(getTimestampMs(undefined), null);
+  assert.equal(getTimestampMs(0), null);
+  assert.equal(getTimestampMs(Number.NaN), null);
+
+  assert.equal(formatElapsedClock(0), '00:00');
+  assert.equal(formatElapsedClock(9), '00:09');
+  assert.equal(formatElapsedClock(65), '01:05');
+  assert.equal(formatElapsedClock(120), '02:00');
+  assert.equal(formatElapsedClock(-12), '00:00');
+  assert.equal(formatElapsedClock(Number.NaN), '00:00');
+  assert.equal(formatElapsedClock(undefined), '00:00');
+});
+
+test('buildIncomingTouchViewState renders active incoming session, optional data, rhythms, themes, STOP, and hydration', () => {
+  const baseStartMs = 1_770_000_000_000;
+  const rhythmOptions = [
+    { id: 'steady', label: 'Steady' },
+    { id: 'pulse', label: 'Pulse' },
+    { id: 'double-beat', label: 'Double Beat' },
+    { id: 'rapid', label: 'Rapid' },
+  ];
+
+  // 1. Valid active session
+  const validView = buildIncomingTouchViewState({
+    session: {
+      id: 'sess-valid',
+      senderUid: 'u1',
+      senderDisplayName: 'Alex Rivera',
+      senderIdentityVisible: true,
+      rhythmId: 'double-beat',
+      customMessage: 'Thinking of you',
+      stickerLabel: 'Coastal Wave',
+      createdAt: { toMillis: () => baseStartMs },
+    },
+    themeId: 'coastal',
+    senderUsername: '@alex_r',
+    vibrationEnabled: true,
+    clockOffsetMs: 500,
+    nowMs: baseStartMs + 42_000,
+    rhythmOptions,
+  });
+  assert.equal(validView.themeId, 'coastal');
+  assert.equal(validView.rhythmLabel, 'Double Beat');
+  assert.equal(validView.elapsedSec, 42);
+  assert.equal(validView.elapsedLabel, '00:42');
+  assert.equal(validView.isPrivateSender, false);
+  assert.equal(validView.senderDisplayName, 'Alex Rivera');
+  assert.equal(validView.cleanHandle, '@alex_r');
+  assert.equal(validView.customMessage, 'Thinking of you');
+  assert.equal(validView.stickerLabel, 'Coastal Wave');
+
+  // 2. Missing optional sender and sticker info + legacy theme coercion + privacy masking
+  const minimalView = buildIncomingTouchViewState({
+    session: {
+      id: 'sess-minimal',
+      rhythmId: 'pulse',
+      createdAt: null,
+    },
+    themeId: 'sunset',
+    senderUsername: '',
+    vibrationEnabled: false,
+    nowMs: baseStartMs + 10_000,
+    rhythmOptions,
+  });
+  assert.equal(minimalView.themeId, 'coastal');
+  assert.equal(minimalView.rhythmLabel, 'Pulse');
+  assert.equal(minimalView.elapsedLabel, '00:00');
+  assert.equal(minimalView.senderDisplayName, 'JoDe Friend');
+  assert.equal(minimalView.cleanHandle, '');
+  assert.equal(minimalView.customMessage, 'You received a touch!');
+  assert.equal(minimalView.stickerLabel, null);
+  assert.equal(minimalView.vibrationEnabled, false);
+
+  const privateView = buildIncomingTouchViewState({
+    session: {
+      id: 'sess-private',
+      senderDisplayName: 'Alex Rivera',
+      senderIdentityVisible: false,
+      rhythmId: 'rapid',
+      createdAt: baseStartMs,
+    },
+    themeId: 'ocean',
+    senderUsername: 'alex_r',
+    nowMs: baseStartMs + 150_000,
+    rhythmOptions,
+  });
+  assert.equal(privateView.themeId, 'coastal');
+  assert.equal(privateView.isPrivateSender, true);
+  assert.equal(privateView.senderDisplayName, 'Private Touch');
+  assert.equal(privateView.cleanHandle, '');
+  assert.equal(privateView.rhythmLabel, 'Rapid');
+  assert.equal(privateView.elapsedSec, 120);
+  assert.equal(privateView.elapsedLabel, '02:00');
+
+  // 3. Unknown or missing rhythm safely falls back to Steady
+  const fallbackRhythmView = buildIncomingTouchViewState({
+    session: { id: 'sess-rhythm', rhythmId: 'custom-unknown' },
+    rhythmOptions,
+  });
+  assert.equal(fallbackRhythmView.rhythmLabel, 'Steady');
+
+  // 4. Launch session hydration flows cleanly into IncomingTouchViewState
+  const hydratedNativeSession = {
+    sessionId: 'sess-hydrated',
+    senderUid: 'u1',
+    rhythmId: 'steady',
+    intensityId: 'medium',
+    senderIdentityVisible: true,
+    senderDisplayName: 'Alex Rivera',
+    customMessage: 'You received a touch!',
+    expiresAtMs: baseStartMs + SESSION_SAFETY_TIMEOUT_MS,
+  };
+  const resolvedIncoming = resolveActiveIncomingExperience({
+    firestoreIncomingSession: null,
+    nativeActiveSession: hydratedNativeSession,
+    touchSessions: [],
+    locallyEndedSessions: {},
+    nowMs: baseStartMs + 5000,
+    clockOffsetMs: 0,
+  });
+  assert.equal(resolvedIncoming?.sessionId, 'sess-hydrated');
+  assert.equal(resolvedIncoming?.isNativeHydrated, true);
+  const hydratedView = buildIncomingTouchViewState({
+    session: resolvedIncoming,
+    themeId: 'coastal',
+    nowMs: baseStartMs + 5000,
+    rhythmOptions,
+  });
+  assert.equal(hydratedView.themeId, 'coastal');
+  assert.equal(hydratedView.rhythmLabel, 'Steady');
+  assert.equal(hydratedView.elapsedLabel, '00:05');
+
+  // 5. STOP clears active incoming experience and produces confirmation for returning Home
+  const afterStopIncoming = resolveActiveIncomingExperience({
+    firestoreIncomingSession: {
+      ...resolvedIncoming,
+      status: 'active',
+    },
+    nativeActiveSession: hydratedNativeSession,
+    touchSessions: [{ sessionId: 'sess-hydrated', status: 'active' }],
+    locallyEndedSessions: { 'sess-hydrated': baseStartMs + 6000 },
+    nowMs: baseStartMs + 6000,
+    clockOffsetMs: 0,
+  });
+  assert.equal(afterStopIncoming, null);
+  assert.equal(
+    getStopConfirmationNotice({ stoppedByRole: 'receiver', actorRole: 'receiver' }),
+    'Stopped by you'
+  );
+});
+
+test('homeViewRules selects up to 4 real friends cleanly without fabricating online status', () => {
+  assert.equal(getProfileInitials('Alex Rivera', 'alex_r'), 'AR');
+  assert.equal(getProfileInitials('Maya', 'maya_j'), 'M');
+  assert.equal(getProfileInitials('', '@sunny_99'), 'S');
+  assert.equal(getProfileInitials('', ''), 'J');
+
+  const friends = [
+    { uid: 'u1', displayName: 'Alex Rivera', joDeId: 'alex_r' },
+    { uid: 'u2', displayName: 'Maya Chen', joDeId: 'maya_c' },
+    { uid: 'u3', displayName: 'Liam Patel', joDeId: 'liam_p' },
+    { uid: 'u4', displayName: 'Noah Brooks', joDeId: 'noah_b' },
+    { uid: 'u5', displayName: 'Zoe Kim', joDeId: 'zoe_k' },
+  ];
+
+  // Prioritizes selected friend #5 inside the 4-friend Home cap
+  const preview = selectHomePreviewFriends(friends, [friends[4]], MAX_HOME_FRIENDS);
+  assert.equal(preview.visibleFriends.length, 4);
+  assert.equal(preview.visibleFriends[0].uid, 'u5');
+  assert.equal(preview.totalCount, 5);
+  assert.equal(preview.selectedCount, 1);
+  assert.equal(preview.hiddenCount, 1);
+  assert.equal(formatHomeFriendsSummary(preview), '1 selected');
+
+  const unselected = selectHomePreviewFriends(friends, [], MAX_HOME_FRIENDS);
+  assert.equal(unselected.selectedCount, 0);
+  assert.equal(formatHomeFriendsSummary(unselected), '5 friends');
+
+  const empty = selectHomePreviewFriends([], []);
+  assert.deepEqual(empty, {
+    visibleFriends: [],
+    totalCount: 0,
+    selectedCount: 0,
+    hiddenCount: 0,
+  });
+  assert.equal(formatHomeFriendsSummary(empty), 'No friends yet');
+});
+
+test('resolveBackdropMode always resolves to Coastal Neutral and keeps animations disabled', () => {
+  assert.deepEqual(
+    resolveBackdropMode({
+      themeId: 'coastal',
+      useHomePhoto: false,
+      animate: true,
+      isVisible: true,
+      appState: 'active',
+      reduceMotionEnabled: false,
+    }),
+    { mode: 'coastal', shouldAnimate: false }
+  );
+
+  // Even stale legacy inputs resolve safely to static Coastal Neutral
+  assert.deepEqual(
+    resolveBackdropMode({
+      themeId: 'ocean',
+      useHomePhoto: true,
+      animate: true,
+      isVisible: true,
+      appState: 'active',
+      reduceMotionEnabled: false,
+    }),
+    { mode: 'coastal', shouldAnimate: false }
+  );
+  assert.deepEqual(
+    resolveBackdropMode({
+      themeId: 'sunset',
+      useHomePhoto: true,
+      animate: true,
+      isVisible: true,
+      appState: 'active',
+      reduceMotionEnabled: false,
+    }),
+    { mode: 'coastal', shouldAnimate: false }
+  );
+});
+
+test('buildSenderDiagnosticSummary computes monotonic timings, preserves Not measurable gaps, and never equates FCM API acceptance with receiver delivery', () => {
+  assert.equal(computeDurationMs(1000.4, 1452.9), 453);
+  assert.equal(computeDurationMs(1000, null), null);
+  assert.equal(computeUtcDeltaMs(1_770_000_000_000, 1_770_000_001_250), 1250);
+  assert.equal(computeUtcDeltaMs(0, 1_770_000_001_250), null);
+  assert.equal(formatDiagnosticMs(42), '42 ms');
+  assert.equal(formatDiagnosticMs(null), 'Not measurable');
+
+  const summary = buildSenderDiagnosticSummary({
+    sessionId: 'sess_diag_101',
+    tapUtcMs: 1_770_000_000_000,
+    tapMonoMs: 5000,
+    tokenStartMonoMs: 5005,
+    tokenEndMonoMs: 5030,
+    httpStartMonoMs: 5031,
+    httpEndMonoMs: 5981,
+    responseUtcMs: 1_770_000_000_985,
+    responseMonoMs: 5985,
+    workerDiagnostics: {
+      requestReceivedUtcMs: 1_770_000_000_420,
+      fcmDispatchedUtcMs: 1_770_000_000_820,
+      durationsMs: {
+        authMs: 8,
+        prechecksMs: 120,
+        lockReadMs: 45,
+        firestoreCommitMs: 95,
+        fcmOauthMs: 2,
+        fcmLookupMs: 38,
+        fcmSendMs: 105,
+        workerTotalMs: 420,
+      },
+    },
+    receiverAckUtcMs: 1_770_000_004_200,
+    receiverAckMonoMs: 9200,
+  });
+
+  assert.equal(summary.metrics.firebaseTokenMs, 25);
+  assert.equal(summary.metrics.workerHttpDurationMs, 950);
+  assert.equal(summary.metrics.senderToWorkerNetworkOverheadMs, 530);
+  assert.equal(summary.metrics.workerTotalMs, 420);
+  assert.equal(summary.metrics.tapToResponseMs, 985);
+  assert.equal(summary.metrics.tapToReceiverAckMs, 4200);
+  assert.match(summary.formattedText, /FCM delivery to receiver: Not measurable from sender/);
+  assert.match(summary.formattedText, /Subject to clock skew/i);
+
+  const partial = buildSenderDiagnosticSummary({ sessionId: 'sess_partial' });
+  assert.equal(partial.metrics.firebaseTokenMs, null);
+  assert.equal(partial.metrics.tapToReceiverAckMs, null);
+  assert.match(partial.formattedText, /Firebase token retrieval \(monotonic\): Not measurable/);
+  assert.match(partial.formattedText, /Worker total processing time: Not measurable/);
+});
+
+test('floating overlay permission rules represent enabled, not_enabled, and unavailable states safely', () => {
+  assert.equal(FLOATING_OVERLAY_COPY.title, 'Floating Incoming Touch');
+  assert.match(FLOATING_OVERLAY_COPY.description, /over other apps/i);
+
+  const webUnavailable = normalizeOverlayCapabilityState(null, {
+    platformOs: 'web',
+    nativeModuleAvailable: false,
+  });
+  assert.equal(webUnavailable.state, OVERLAY_PERMISSION_STATES.UNAVAILABLE);
+  assert.equal(webUnavailable.stateLabel, 'Not supported');
+  assert.deepEqual(resolveOverlayActionBehavior(webUnavailable), {
+    action: 'none',
+    requiresOsSettings: false,
+  });
+
+  const lowRamUnavailable = normalizeOverlayCapabilityState(
+    {
+      supported: false,
+      canDrawOverlays: false,
+      featureEnabled: true,
+      isLowRamDevice: true,
+      androidApiLevel: 34,
+      reason: 'low-ram-device-unsupported',
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+  assert.equal(lowRamUnavailable.state, OVERLAY_PERMISSION_STATES.UNAVAILABLE);
+  assert.match(lowRamUnavailable.detailText, /low-RAM/i);
+
+  const osDenied = normalizeOverlayCapabilityState(
+    {
+      supported: true,
+      canDrawOverlays: false,
+      featureEnabled: true,
+      androidApiLevel: 34,
+      settingsIntentAvailable: true,
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+  assert.equal(osDenied.state, OVERLAY_PERMISSION_STATES.NOT_ENABLED);
+  assert.equal(osDenied.stateLabel, 'Not enabled');
+  assert.deepEqual(resolveOverlayActionBehavior(osDenied), {
+    action: 'explain_then_open_settings',
+    requiresOsSettings: true,
+  });
+
+  const osGrantedButDisabledInApp = normalizeOverlayCapabilityState(
+    {
+      supported: true,
+      canDrawOverlays: true,
+      featureEnabled: false,
+      androidApiLevel: 34,
+      settingsIntentAvailable: true,
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+  assert.equal(osGrantedButDisabledInApp.state, OVERLAY_PERMISSION_STATES.NOT_ENABLED);
+  assert.deepEqual(resolveOverlayActionBehavior(osGrantedButDisabledInApp), {
+    action: 'enable_in_app',
+    requiresOsSettings: false,
+  });
+
+  const fullyEnabled = normalizeOverlayCapabilityState(
+    {
+      supported: true,
+      canDrawOverlays: true,
+      featureEnabled: true,
+      androidApiLevel: 34,
+      settingsIntentAvailable: true,
+    },
+    { platformOs: 'android', nativeModuleAvailable: true }
+  );
+  assert.equal(fullyEnabled.state, OVERLAY_PERMISSION_STATES.ENABLED);
+  assert.equal(fullyEnabled.stateLabel, 'Enabled');
+  assert.deepEqual(resolveOverlayActionBehavior(fullyEnabled), {
+    action: 'disable_in_app',
+    requiresOsSettings: false,
+  });
 });

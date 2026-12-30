@@ -1,70 +1,8 @@
 export const THEMES = {
-  ocean: {
-    id: 'ocean',
-    label: 'Ocean',
-    subtitle: 'Marine green & calm sea light',
-    statusBarStyle: 'dark',
-    useHomePhoto: true,
-    bgBase: '#F2FAFB',
-    homeOverlay: 'rgba(242, 250, 251, 0.44)',
-    navBg: '#FFFFFF',
-    surface: 'rgba(255, 255, 255, 0.90)',
-    surfaceSolid: '#FFFFFF',
-    surfaceTinted: '#E4F6F8',
-    surfaceMuted: '#EBF4F5',
-    border: '#D6EBEE',
-    borderStrong: '#B2DCE2',
-    primary: '#176B60',
-    primaryPressed: '#11534A',
-    primarySoft: 'rgba(23, 107, 96, 0.10)',
-    secondary: '#18B8CB',
-    accent: '#18B8CB',
-    accentSoft: 'rgba(24, 184, 203, 0.14)',
-    highlight: '#18B8CB',
-    ringOuter: 'rgba(255, 255, 255, 0.48)',
-    ringInner: 'rgba(24, 184, 203, 0.30)',
-    textPrimary: '#11363A',
-    textSecondary: '#4F7275',
-    textMuted: '#739295',
-    textOnPrimary: '#FFFFFF',
-    danger: '#C04444',
-    dangerSoft: '#FDEEEE',
-  },
-  sunset: {
-    id: 'sunset',
-    label: 'Sunset',
-    subtitle: 'Warm coral & soft golden hour',
-    statusBarStyle: 'dark',
-    useHomePhoto: true,
-    bgBase: '#FDF7F3',
-    homeOverlay: 'rgba(253, 247, 243, 0.42)',
-    navBg: '#FFFFFF',
-    surface: 'rgba(255, 255, 255, 0.90)',
-    surfaceSolid: '#FFFFFF',
-    surfaceTinted: '#FCECE2',
-    surfaceMuted: '#F6ECE6',
-    border: '#EFE0D7',
-    borderStrong: '#DFC4B4',
-    primary: '#D45234',
-    primaryPressed: '#B44026',
-    primarySoft: 'rgba(212, 82, 52, 0.10)',
-    secondary: '#F29A3E',
-    accent: '#F29A3E',
-    accentSoft: 'rgba(242, 154, 62, 0.15)',
-    highlight: '#F2B56B',
-    ringOuter: 'rgba(255, 255, 255, 0.46)',
-    ringInner: 'rgba(242, 154, 62, 0.32)',
-    textPrimary: '#381F1A',
-    textSecondary: '#78534B',
-    textMuted: '#9B776F',
-    textOnPrimary: '#FFFFFF',
-    danger: '#BD3F3F',
-    dangerSoft: '#FDEEEE',
-  },
   coastal: {
     id: 'coastal',
     label: 'Coastal Neutral',
-    subtitle: 'Warm white, marine green & subtle coral',
+    subtitle: 'Warm white, marine green & cyan-blue accents',
     statusBarStyle: 'dark',
     useHomePhoto: false,
     bgBase: '#F7F8F5',
@@ -79,20 +17,56 @@ export const THEMES = {
     primary: '#176B60',
     primaryPressed: '#11534A',
     primarySoft: 'rgba(23, 107, 96, 0.10)',
-    secondary: '#18B8CB',
-    accent: '#E98963',
-    accentSoft: 'rgba(233, 137, 99, 0.13)',
-    highlight: '#F2B56B',
-    ringOuter: 'rgba(24, 184, 203, 0.10)',
+    secondary: '#0AB8D8',
+    accent: '#0AB8D8',
+    accentSoft: 'rgba(10, 184, 216, 0.12)',
+    highlight: '#E98963',
+    ringOuter: 'rgba(10, 184, 216, 0.10)',
     ringInner: 'rgba(23, 107, 96, 0.18)',
     textPrimary: '#243B3A',
-    textSecondary: '#718581',
+    textSecondary: '#667B77',
     textMuted: '#718581',
     textOnPrimary: '#FFFFFF',
     danger: '#BD4444',
     dangerSoft: '#FDEEEE',
   },
 };
+
+export const DEFAULT_THEME_ID = 'coastal';
+export const VALID_THEME_IDS = ['coastal'];
+
+export function isValidThemeId(themeId) {
+  return typeof themeId === 'string' && VALID_THEME_IDS.includes(themeId);
+}
+
+export function getThemeById(_themeId) {
+  return THEMES[DEFAULT_THEME_ID];
+}
+
+/**
+ * Migrates any legacy non-Coastal saved preference cleanly
+ * to Coastal Neutral and reports whether storage should be updated.
+ */
+export function migrateSavedThemePreference(savedThemeId) {
+  const hasSaved = typeof savedThemeId === 'string' && savedThemeId.trim().length > 0;
+  return {
+    themeId: DEFAULT_THEME_ID,
+    migrated: hasSaved && !isValidThemeId(savedThemeId),
+  };
+}
+
+/**
+ * Resolves initial or post-login theme strictly to Coastal Neutral,
+ * automatically migrating any legacy non-Coastal saved preferences.
+ */
+export function resolvePreferredThemeId({
+  userSavedThemeId = null,
+  loggedOutSavedThemeId = null,
+  isAuthenticated = false,
+} = {}) {
+  const candidate = isAuthenticated ? userSavedThemeId : loggedOutSavedThemeId;
+  return migrateSavedThemePreference(candidate).themeId;
+}
 
 export const SPACING = {
   xs: 6,
