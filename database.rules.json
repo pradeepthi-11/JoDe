@@ -1,0 +1,41 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "friendLinks": {
+      "$ownerUid": {
+        ".read": "auth != null && auth.uid === $ownerUid",
+        "$viewerUid": {
+          ".read": "auth != null && (auth.uid === $ownerUid || auth.uid === $viewerUid)",
+          ".write": "auth != null && ((newData.exists() && auth.uid === $ownerUid && $viewerUid !== $ownerUid && newData.val() === true) || (!newData.exists() && (auth.uid === $ownerUid || auth.uid === $viewerUid)))"
+        }
+      }
+    },
+    "presence": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('friendLinks').child($uid).child(auth.uid).val() === true)",
+        "devices": {
+          "$deviceId": {
+            ".write": "auth != null && auth.uid === $uid && $deviceId.matches(/^[a-zA-Z0-9_-]{4,64}$/)",
+            ".validate": "newData.hasChildren(['state', 'connected', 'lastChanged']) && ((newData.child('connected').val() === true && (newData.child('state').val() === 'online' || newData.child('state').val() === 'away')) || (newData.child('connected').val() === false && newData.child('state').val() === 'offline'))",
+            "state": {
+              ".validate": "newData.isString() && (newData.val() === 'online' || newData.val() === 'away' || newData.val() === 'offline')"
+            },
+            "connected": {
+              ".validate": "newData.isBoolean()"
+            },
+            "lastChanged": {
+              ".validate": "newData.val() === now"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

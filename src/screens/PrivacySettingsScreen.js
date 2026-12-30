@@ -39,7 +39,7 @@ export function PrivacySettingsScreen({
   onBack,
   onOpenAddFriends,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 

@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -12,7 +13,12 @@ import {
 } from 'react-native';
 import { RADII, SPACING, THEMES } from '../constants/themes';
 import { triggerSelectionTick } from '../services/vibrationService';
-import { formatSyncTimestamp } from '../utils/friendRules';
+import {
+  formatSyncTimestamp,
+  resolveFriendDisplayName,
+} from '../utils/friendRules';
+import { getProfileInitials } from '../utils/homeViewRules';
+import { formatFriendPresenceDisplay } from '../utils/presenceRules';
 import { MAX_SESSION_RECIPIENTS } from '../utils/sessionRules';
 import { CheckIcon, FriendsIcon, SearchIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
@@ -21,6 +27,7 @@ import { ScreenHeader } from '../components/ScreenHeader';
 export function RecipientSelectionScreen({
   themeId,
   friends = [],
+  friendPresenceMap = {},
   selectedFriendUids = [],
   loading = false,
   refreshing = false,
@@ -33,7 +40,7 @@ export function RecipientSelectionScreen({
   onOpenAddFriends,
   onContinueToSendTouch,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -42,6 +49,12 @@ export function RecipientSelectionScreen({
   );
   const [filterText, setFilterText] = useState('');
   const [refreshError, setRefreshError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
 
   const handleManualRefresh = async () => {
     if (refreshing || !onRefresh) return;
@@ -256,11 +269,19 @@ export function RecipientSelectionScreen({
             <View style={[styles.listBorder, { borderTopColor: theme.border }]}>
               {filteredFriends.map((friend) => {
                 const selected = selectedFriendUids.includes(friend.uid);
-                const initial = (
-                  friend.displayName?.[0] ||
-                  friend.joDeId?.[0] ||
-                  'J'
-                ).toUpperCase();
+                const displayName = resolveFriendDisplayName(friend);
+                const initial = getProfileInitials(displayName, friend.joDeId);
+                const avatarUri =
+                  typeof friend.photoURL === 'string' && friend.photoURL.trim()
+                    ? friend.photoURL.trim()
+                    : typeof friend.avatarUrl === 'string' &&
+                        friend.avatarUrl.trim()
+                      ? friend.avatarUrl.trim()
+                      : '';
+                const presence = formatFriendPresenceDisplay(
+                  friendPresenceMap?.[friend.uid],
+                  nowMs
+                );
 
                 return (
                   <Pressable
@@ -301,6 +322,11 @@ export function RecipientSelectionScreen({
                     >
                       {selected ? (
                         <CheckIcon color={theme.textOnPrimary} size={17} />
+                      ) : avatarUri ? (
+                        <Image
+                          source={{ uri: avatarUri }}
+                          style={styles.avatarImage}
+                        />
                       ) : (
                         <Text
                           style={[
@@ -317,18 +343,28 @@ export function RecipientSelectionScreen({
                       <Text
                         style={[styles.friendName, { color: theme.textPrimary }]}
                         numberOfLines={1}
+                        ellipsizeMode="tail"
                       >
-                        {friend.displayName}
+                        {displayName}
                       </Text>
-                      <Text
-                        style={[
-                          styles.friendHandle,
-                          { color: theme.textSecondary },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        @{friend.joDeId}
-                      </Text>
+                      <View style={styles.friendPresenceRow}>
+                        <View
+                          style={[
+                            styles.presenceDot,
+                            { backgroundColor: presence.dotColor },
+                          ]}
+                        />
+                        <Text
+                          style={[
+                            styles.friendHandle,
+                            { color: theme.textSecondary },
+                          ]}
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                        >
+                          {presence.statusText}
+                        </Text>
+                      </View>
                     </View>
 
                     <Text
@@ -481,19 +517,35 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  avatarImage: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+  },
   avatarInitial: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
   },
   friendMeta: {
     flex: 1,
+  },
+  friendPresenceRow: {
+    marginTop: 2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  presenceDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   friendName: {
     fontSize: 15,
     fontWeight: '600',
   },
   friendHandle: {
-    marginTop: 2,
+    flexShrink: 1,
     fontSize: 12,
   },
   selectState: {

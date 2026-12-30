@@ -8,6 +8,7 @@ import {
   getRelationshipWithUser,
   getSortedUserPair,
   partitionFriendRequests,
+  resolveFocusedFriendRequest,
 } from '../src/utils/friendRules.js';
 
 /**
@@ -466,4 +467,85 @@ test('buildAcceptedFriendsList deduplicates, sorts, and resolves both users symm
   assert.equal(bobList.length, 1);
   assert.equal(bobList[0].uid, 'uidA');
   assert.equal(bobList[0].joDeId, 'alice_1');
+});
+
+test('resolveFocusedFriendRequest handles notification tap navigation, warm/cold launch matching, and post-action states without errors', () => {
+  const sim = createFriendFirestoreSimulator();
+  sim.registerUser('uidA', 'alice_1', 'Alice');
+  sim.registerUser('uidB', 'bob_2', 'Bob');
+  sim.registerUser('uidC', 'charlie_3', 'Charlie');
+
+  const req = sim.sendRequest({
+    authUid: 'uidA',
+    senderJoDeId: 'alice_1',
+    receiverUid: 'uidB',
+    receiverJoDeId: 'bob_2',
+  });
+
+  // 1. Recipient taps notification (warm or cold launch) -> switches to incoming & finds exact pending request
+  const bobReqs = sim.listRequestsForUser('uidB');
+  const bobParts = partitionFriendRequests(bobReqs, 'uidB');
+  const focusedPending = resolveFocusedFriendRequest({
+    requestId: req.pairId,
+    incomingRequests: bobParts.incoming,
+    sentRequests: bobParts.sent,
+    friendRequests: bobReqs,
+    friendships: sim.listFriendshipsForUser('uidB'),
+    currentUid: 'uidB',
+  });
+  assert.equal(focusedPending.hasTarget, true);
+  assert.equal(focusedPending.preferredSection, 'incoming');
+  assert.equal(focusedPending.state, 'pending_incoming');
+  assert.equal(focusedPending.request?.pairId, req.pairId);
+  assert.equal(focusedPending.notice, '');
+
+  // 2. Recipient accepts after tapping notification -> shows calm friendship status instead of missing/error
+  sim.tick();
+  sim.acceptRequest({ authUid: 'uidB', pairId: req.pairId });
+  const afterAcceptReqs = sim.listRequestsForUser('uidB');
+  const afterAcceptParts = partitionFriendRequests(afterAcceptReqs, 'uidB');
+  const focusedAccepted = resolveFocusedFriendRequest({
+    requestId: req.pairId,
+    incomingRequests: afterAcceptParts.incoming,
+    sentRequests: afterAcceptParts.sent,
+    friendRequests: afterAcceptReqs,
+    friendships: sim.listFriendshipsForUser('uidB'),
+    currentUid: 'uidB',
+  });
+  assert.equal(focusedAccepted.state, 'accepted');
+  assert.match(focusedAccepted.notice, /already friends/i);
+
+  // 3. Another request declined before user opens notification -> calm declined notice
+  const req2 = sim.sendRequest({
+    authUid: 'uidC',
+    senderJoDeId: 'charlie_3',
+    receiverUid: 'uidB',
+    receiverJoDeId: 'bob_2',
+  });
+  sim.tick();
+  sim.declineRequest({ authUid: 'uidB', pairId: req2.pairId });
+  const afterDeclineReqs = sim.listRequestsForUser('uidB');
+  const afterDeclineParts = partitionFriendRequests(afterDeclineReqs, 'uidB');
+  const focusedDeclined = resolveFocusedFriendRequest({
+    requestId: req2.pairId,
+    incomingRequests: afterDeclineParts.incoming,
+    sentRequests: afterDeclineParts.sent,
+    friendRequests: afterDeclineReqs,
+    friendships: sim.listFriendshipsForUser('uidB'),
+    currentUid: 'uidB',
+  });
+  assert.equal(focusedDeclined.state, 'declined');
+  assert.match(focusedDeclined.notice, /already been declined/i);
+
+  // 4. Request missing/deleted -> safe informational status
+  const focusedMissing = resolveFocusedFriendRequest({
+    requestId: 'uidX_uidB',
+    incomingRequests: [],
+    sentRequests: [],
+    friendRequests: [],
+    friendships: [],
+    currentUid: 'uidB',
+  });
+  assert.equal(focusedMissing.state, 'missing');
+  assert.match(focusedMissing.notice, /no longer pending/i);
 });

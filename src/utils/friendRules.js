@@ -112,6 +112,33 @@ export function partitionFriendRequests(friendRequests = [], currentUid) {
   return { incoming, sent };
 }
 
+const EMAIL_LIKE_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Resolves a friend's real saved profile display name without ever falling back
+ * to Firebase UIDs, JoDe IDs, email addresses, or fabricated names.
+ */
+export function resolveFriendDisplayName(friend = null) {
+  if (!friend || typeof friend !== 'object') return 'JoDe Friend';
+  const uid = String(friend.uid || '').trim();
+  const joDeId = String(friend.joDeId || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+
+  const candidates = [friend.displayName, friend.fullName, friend.name];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = raw.trim().replace(/\s+/g, ' ');
+    if (!cleaned) continue;
+    if (uid && cleaned === uid) continue;
+    if (joDeId && cleaned.replace(/^@+/, '').toLowerCase() === joDeId) continue;
+    if (EMAIL_LIKE_REGEX.test(cleaned)) continue;
+    return cleaned;
+  }
+  return 'JoDe Friend';
+}
+
 /**
  * Maps a mutual friendship document to the friend's public display details
  * relative to currentUid.
@@ -144,7 +171,11 @@ export function extractFriendProfile(friendship, currentUid) {
     friendshipId: friendship.friendshipId || friendship.id,
     uid: friendUid,
     joDeId: friendJoDeId,
-    displayName: friendDisplayName || 'JoDe Member',
+    displayName: resolveFriendDisplayName({
+      uid: friendUid,
+      joDeId: friendJoDeId,
+      displayName: friendDisplayName,
+    }),
     createdAt: friendship.createdAt || null,
     updatedAt: friendship.updatedAt || null,
   };
@@ -175,6 +206,113 @@ export function buildAcceptedFriendsList(friendships = [], currentUid) {
   return Array.from(byUid.values()).sort((a, b) =>
     a.displayName.localeCompare(b.displayName)
   );
+}
+
+/**
+ * Resolves a notification-targeted friend request ID into an actionable state or a
+ * calm non-error status notice if the request was already accepted, declined, or cancelled.
+ */
+export function resolveFocusedFriendRequest({
+  requestId = '',
+  incomingRequests = [],
+  sentRequests = [],
+  friendRequests = [],
+  friendships = [],
+  currentUid = null,
+}) {
+  const cleanId = String(requestId || '').trim();
+  if (!cleanId) {
+    return { hasTarget: false, preferredSection: 'incoming', state: 'none', request: null, notice: '' };
+  }
+
+  const matchesId = (item) =>
+    item && (item.pairId === cleanId || item.id === cleanId || item.friendshipId === cleanId);
+
+  const incomingMatch = incomingRequests.find(matchesId) || null;
+  if (incomingMatch) {
+    return {
+      hasTarget: true,
+      preferredSection: 'incoming',
+      state: 'pending_incoming',
+      request: incomingMatch,
+      notice: '',
+    };
+  }
+
+  const sentMatch = sentRequests.find(matchesId) || null;
+  if (sentMatch) {
+    return {
+      hasTarget: true,
+      preferredSection: 'sent',
+      state: 'pending_sent',
+      request: sentMatch,
+      notice: '',
+    };
+  }
+
+  const friendshipMatch = friendships.find(matchesId) || null;
+  if (friendshipMatch) {
+    const profile = currentUid
+      ? extractFriendProfile(friendshipMatch, currentUid)
+      : null;
+    const notice = profile?.joDeId
+      ? `You and @${profile.joDeId} are already friends.`
+      : 'You are already friends.';
+    return {
+      hasTarget: true,
+      preferredSection: 'incoming',
+      state: 'accepted',
+      request: null,
+      notice,
+    };
+  }
+
+  const rawMatch = friendRequests.find(matchesId) || null;
+  if (rawMatch) {
+    switch (rawMatch.status) {
+      case FRIEND_REQUEST_STATUS.ACCEPTED: {
+        const handle =
+          rawMatch.senderUid === currentUid
+            ? rawMatch.receiverJoDeId
+            : rawMatch.senderJoDeId;
+        return {
+          hasTarget: true,
+          preferredSection: 'incoming',
+          state: 'accepted',
+          request: rawMatch,
+          notice: handle
+            ? `You and @${handle} are already friends.`
+            : 'This friend request was already accepted.',
+        };
+      }
+      case FRIEND_REQUEST_STATUS.DECLINED:
+        return {
+          hasTarget: true,
+          preferredSection: 'incoming',
+          state: 'declined',
+          request: rawMatch,
+          notice: 'This friend request has already been declined.',
+        };
+      case FRIEND_REQUEST_STATUS.CANCELLED:
+        return {
+          hasTarget: true,
+          preferredSection: 'incoming',
+          state: 'cancelled',
+          request: rawMatch,
+          notice: 'This friend request was cancelled by the sender.',
+        };
+      default:
+        break;
+    }
+  }
+
+  return {
+    hasTarget: true,
+    preferredSection: 'incoming',
+    state: 'missing',
+    request: null,
+    notice: 'This friend request is no longer pending.',
+  };
 }
 
 export function formatSyncTimestamp(ms) {

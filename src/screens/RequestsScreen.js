@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -19,7 +19,10 @@ import {
   mapFriendError,
 } from '../services/friendService';
 import { triggerSelectionTick } from '../services/vibrationService';
-import { formatSyncTimestamp } from '../utils/friendRules';
+import {
+  formatSyncTimestamp,
+  resolveFocusedFriendRequest,
+} from '../utils/friendRules';
 import { RefreshIcon, RequestsIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
 
@@ -28,6 +31,10 @@ export function RequestsScreen({
   currentUid,
   incomingRequests = [],
   sentRequests = [],
+  friendRequests = [],
+  friendships = [],
+  focusedRequestId = '',
+  onClearFocusedRequest,
   loading = false,
   refreshing = false,
   lastUpdatedAt = 0,
@@ -35,12 +42,31 @@ export function RequestsScreen({
   syncError = '',
   onOpenAddFriends,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
   const [section, setSection] = useState('incoming');
   const [busyPairId, setBusyPairId] = useState('');
   const [feedback, setFeedback] = useState(null);
+
+  const focusedResolution = resolveFocusedFriendRequest({
+    requestId: focusedRequestId,
+    incomingRequests,
+    sentRequests,
+    friendRequests,
+    friendships,
+    currentUid,
+  });
+
+  useEffect(() => {
+    if (focusedResolution.hasTarget && focusedResolution.preferredSection) {
+      setSection(focusedResolution.preferredSection);
+    }
+  }, [
+    focusedResolution.hasTarget,
+    focusedResolution.preferredSection,
+    focusedRequestId,
+  ]);
 
   const topInset =
     Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 12 : 56;
@@ -64,6 +90,7 @@ export function RequestsScreen({
     setBusyPairId(req.pairId);
     try {
       await acceptFriendRequest({ pairId: req.pairId, currentUid });
+      onClearFocusedRequest?.();
       setFeedback({
         ok: true,
         text: `You and @${req.senderJoDeId} are now friends.`,
@@ -85,6 +112,7 @@ export function RequestsScreen({
     setBusyPairId(req.pairId);
     try {
       await declineFriendRequest({ pairId: req.pairId, currentUid });
+      onClearFocusedRequest?.();
       setFeedback({
         ok: true,
         text: `Declined friend request from @${req.senderJoDeId}.`,
@@ -106,6 +134,7 @@ export function RequestsScreen({
     setBusyPairId(req.pairId);
     try {
       await cancelFriendRequest({ pairId: req.pairId, currentUid });
+      onClearFocusedRequest?.();
       setFeedback({
         ok: true,
         text: `Cancelled friend request to @${req.receiverJoDeId}.`,
@@ -228,6 +257,30 @@ export function RequestsScreen({
           </View>
         ) : null}
 
+        {!loading && focusedResolution.hasTarget && focusedResolution.notice ? (
+          <View
+            style={[
+              styles.feedbackBanner,
+              styles.focusedNoticeRow,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.primary,
+              },
+            ]}
+          >
+            <Text style={[styles.feedbackText, styles.focusedNoticeText, { color: theme.textPrimary }]}>
+              {focusedResolution.notice}
+            </Text>
+            {onClearFocusedRequest ? (
+              <Pressable accessibilityRole="button" onPress={onClearFocusedRequest}>
+                <Text style={[styles.dismissLink, { color: theme.primary }]}>
+                  Dismiss
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {feedback ? (
           <View
             style={[
@@ -309,11 +362,25 @@ export function RequestsScreen({
                 : req.receiverJoDeId;
               const initial = (displayName[0] || handle?.[0] || 'J').toUpperCase();
               const isBusy = busyPairId === req.pairId;
+              const isFocused = Boolean(
+                focusedRequestId &&
+                  (req.pairId === focusedRequestId || req.id === focusedRequestId)
+              );
 
               return (
                 <View
                   key={req.pairId || req.id}
-                  style={[styles.requestRow, { borderBottomColor: theme.border }]}
+                  style={[
+                    styles.requestRow,
+                    {
+                      borderBottomColor: theme.border,
+                      backgroundColor: isFocused
+                        ? theme.primarySoft
+                        : 'transparent',
+                      paddingHorizontal: isFocused ? 8 : 0,
+                      borderRadius: isFocused ? RADII.sm : 0,
+                    },
+                  ]}
                 >
                   <View
                     style={[
@@ -342,7 +409,12 @@ export function RequestsScreen({
                       style={[styles.rowHandle, { color: theme.textSecondary }]}
                       numberOfLines={1}
                     >
-                      @{handle} • {isIncoming ? 'Incoming' : 'Pending'}
+                      @{handle} •{' '}
+                      {isFocused
+                        ? 'New notification'
+                        : isIncoming
+                          ? 'Incoming'
+                          : 'Pending'}
                     </Text>
                   </View>
 
@@ -447,6 +519,19 @@ export function RequestsScreen({
 const styles = StyleSheet.create({
   content: {
     paddingBottom: 32,
+  },
+  focusedNoticeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  focusedNoticeText: {
+    flex: 1,
+  },
+  dismissLink: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   header: {
     flexDirection: 'row',

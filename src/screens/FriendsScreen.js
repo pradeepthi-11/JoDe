@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Platform,
   Pressable,
   RefreshControl,
@@ -16,7 +17,12 @@ import {
 import { RADII, SPACING, THEMES, TYPOGRAPHY } from '../constants/themes';
 import { mapFriendError, removeFriendship } from '../services/friendService';
 import { triggerSelectionTick } from '../services/vibrationService';
-import { formatSyncTimestamp } from '../utils/friendRules';
+import {
+  formatSyncTimestamp,
+  resolveFriendDisplayName,
+} from '../utils/friendRules';
+import { getProfileInitials } from '../utils/homeViewRules';
+import { formatFriendPresenceDisplay } from '../utils/presenceRules';
 import {
   CheckIcon,
   FriendsIcon,
@@ -25,10 +31,12 @@ import {
   SearchIcon,
 } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import { JoDeSymbol } from '../components/JoDeWordmark';
 
 export function FriendsScreen({
   themeId,
   friends = [],
+  friendPresenceMap = {},
   loading = false,
   refreshing = false,
   lastUpdatedAt = 0,
@@ -39,13 +47,19 @@ export function FriendsScreen({
   onOpenAddFriends,
   onOpenRecipientSelection,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
   const [query, setQuery] = useState('');
   const [selectionMode, setSelectionMode] = useState('single');
   const [removingId, setRemovingId] = useState('');
   const [feedback, setFeedback] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
 
   const topInset =
     Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 12 : 56;
@@ -133,9 +147,12 @@ export function FriendsScreen({
       >
         <View style={styles.header}>
           <View style={styles.titleBlock}>
-            <Text style={[styles.title, { color: theme.textPrimary }]}>
-              Friends
-            </Text>
+            <View style={styles.headerTitleRow}>
+              <JoDeSymbol size={22} />
+              <Text style={[styles.title, { color: theme.textPrimary }]}>
+                Friends
+              </Text>
+            </View>
             {lastUpdatedLabel ? (
               <Text style={[styles.updatedHint, { color: theme.textMuted }]}>
                 {lastUpdatedLabel}
@@ -367,12 +384,20 @@ export function FriendsScreen({
             <View style={[styles.friendsList, { borderTopColor: theme.border }]}>
               {filteredFriends.map((friend) => {
                 const selected = selectedFriendUids.includes(friend.uid);
-                const initial = (
-                  friend.displayName?.[0] ||
-                  friend.joDeId?.[0] ||
-                  'J'
-                ).toUpperCase();
+                const displayName = resolveFriendDisplayName(friend);
+                const initial = getProfileInitials(displayName, friend.joDeId);
+                const avatarUri =
+                  typeof friend.photoURL === 'string' && friend.photoURL.trim()
+                    ? friend.photoURL.trim()
+                    : typeof friend.avatarUrl === 'string' &&
+                        friend.avatarUrl.trim()
+                      ? friend.avatarUrl.trim()
+                      : '';
                 const isRemoving = removingId === friend.friendshipId;
+                const presence = formatFriendPresenceDisplay(
+                  friendPresenceMap?.[friend.uid],
+                  nowMs
+                );
 
                 return (
                   <Pressable
@@ -410,6 +435,11 @@ export function FriendsScreen({
                     >
                       {selected ? (
                         <CheckIcon color={theme.textOnPrimary} size={18} />
+                      ) : avatarUri ? (
+                        <Image
+                          source={{ uri: avatarUri }}
+                          style={styles.avatarImage}
+                        />
                       ) : (
                         <Text
                           style={[
@@ -426,18 +456,28 @@ export function FriendsScreen({
                       <Text
                         style={[styles.friendName, { color: theme.textPrimary }]}
                         numberOfLines={1}
+                        ellipsizeMode="tail"
                       >
-                        {friend.displayName}
+                        {displayName}
                       </Text>
-                      <Text
-                        style={[
-                          styles.friendHandle,
-                          { color: theme.textSecondary },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        @{friend.joDeId} • Connected
-                      </Text>
+                      <View style={styles.friendPresenceRow}>
+                        <View
+                          style={[
+                            styles.presenceDot,
+                            { backgroundColor: presence.dotColor },
+                          ]}
+                        />
+                        <Text
+                          style={[
+                            styles.friendHandle,
+                            { color: theme.textSecondary },
+                          ]}
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                        >
+                          {presence.statusText}
+                        </Text>
+                      </View>
                     </View>
 
                     <Pressable
@@ -491,6 +531,11 @@ const styles = StyleSheet.create({
   },
   titleBlock: {
     flex: 1,
+  },
+  headerTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   title: {
     ...TYPOGRAPHY.screenTitle,
@@ -601,19 +646,35 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  avatarImage: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+  },
   avatarInitial: {
-    fontSize: 17,
+    fontSize: 15,
     fontWeight: '700',
   },
   friendMeta: {
     flex: 1,
+  },
+  friendPresenceRow: {
+    marginTop: 2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  presenceDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   friendName: {
     fontSize: 15,
     fontWeight: '600',
   },
   friendHandle: {
-    marginTop: 2,
+    flexShrink: 1,
     fontSize: 12,
   },
   removeBtn: {

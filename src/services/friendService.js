@@ -9,7 +9,13 @@ import {
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { auth, db } from '../../firebase';
+import { ref, set } from 'firebase/database';
+import { auth, db, rtdb } from '../../firebase';
+import { getWorkerBaseUrl } from '../constants/appConfig';
+import {
+  executeWorkerFetch,
+  WORKER_REQUEST_TIMEOUT_MS,
+} from '../utils/sessionRules';
 import {
   buildPairId,
   FRIEND_REQUEST_STATUS,
@@ -24,7 +30,7 @@ function createFriendError(message, reason) {
 }
 
 export function mapFriendError(error) {
-  if (error?.isFriendError) {
+  if (error?.isFriendError || error?.isSessionError) {
     return error.message;
   }
   const code = error?.code || '';
@@ -167,6 +173,27 @@ export async function sendFriendRequest({
 
   const pairId = buildPairId(callerUid, targetProfile.uid);
   const participantIds = getSortedUserPair(callerUid, targetProfile.uid);
+
+  const workerUrl = getWorkerBaseUrl();
+  if (workerUrl && auth.currentUser?.uid === callerUid) {
+    const idToken = await auth.currentUser.getIdToken();
+    const res = await executeWorkerFetch({
+      url: `${workerUrl}/v1/friend-requests`,
+      method: 'POST',
+      idToken,
+      body: {
+        targetUid: targetProfile.uid,
+        targetJoDeId: targetProfile.joDeId,
+      },
+      timeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+      verifyBeforeDispatch: () => auth.currentUser?.uid === callerUid,
+    });
+    return {
+      pairId: res?.pairId || pairId,
+      status: res?.status || FRIEND_REQUEST_STATUS.PENDING,
+      delivery: res?.delivery || null,
+    };
+  }
 
   return runTransaction(db, async (transaction) => {
     const reqRef = doc(db, 'friendRequests', pairId);
@@ -435,4 +462,21 @@ export async function removeFriendship({ friendshipId }) {
     throw createFriendError('Invalid friendship ID.', 'invalid-id');
   }
   await deleteDoc(doc(db, 'friendships', friendshipId));
+
+  const callerUid = auth.currentUser?.uid;
+  const parts = String(friendshipId).split('_');
+  if (rtdb && callerUid && parts.length === 2) {
+    const otherUid =
+      parts[0] === callerUid ? parts[1] : parts[1] === callerUid ? parts[0] : '';
+    if (otherUid) {
+      Promise.all([
+        set(ref(rtdb, `friendLinks/${callerUid}/${otherUid}`), null).catch(
+          () => {}
+        ),
+        set(ref(rtdb, `friendLinks/${otherUid}/${callerUid}`), null).catch(
+          () => {}
+        ),
+      ]).catch(() => {});
+    }
+  }
 }
