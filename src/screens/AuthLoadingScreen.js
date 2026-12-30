@@ -6,8 +6,12 @@ import {
   View,
 } from 'react-native';
 import { RADII, SPACING, THEMES, TYPOGRAPHY } from '../constants/themes';
-import { IrritateWaveIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import {
+  JoDeSymbol,
+  JoDeWordmark,
+  JODE_BRAND_CYAN,
+} from '../components/JoDeWordmark';
 
 export function AuthLoadingScreen({
   themeId,
@@ -15,19 +19,22 @@ export function AuthLoadingScreen({
   onRetry,
   onSignOut,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
 
   return (
     <AtmosphericBackground theme={theme}>
       <View style={styles.center}>
-        <View style={[styles.logoCircle, { backgroundColor: theme.primary }]}>
-          <IrritateWaveIcon
-            color={theme.textOnPrimary}
-            accentColor={theme.textOnPrimary}
-            size={28}
-          />
-        </View>
-        <Text style={[styles.brand, { color: theme.textPrimary }]}>JoDe</Text>
+        <JoDeSymbol
+          size={76}
+          accessible
+          accessibilityLabel="JoDe vibration symbol"
+          style={styles.symbol}
+        />
+        <JoDeWordmark
+          color={JODE_BRAND_CYAN}
+          size={28}
+          style={styles.brand}
+        />
 
         {errorMessage ? (
           <View style={styles.errorBlock}>
@@ -85,12 +92,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: SPACING.lg,
   },
-  logoCircle: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    alignItems: 'center',
-    justifyContent: 'center',
+  symbol: {
+    marginBottom: 2,
   },
   brand: {
     ...TYPOGRAPHY.brand,

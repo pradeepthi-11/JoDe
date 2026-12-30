@@ -28,9 +28,12 @@ import {
   EyeIcon,
   EyeOffIcon,
   GoogleGIcon,
-  IrritateWaveIcon,
 } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import {
+  JoDeHorizontalLogo,
+  JODE_BRAND_CYAN,
+} from '../components/JoDeWordmark';
 
 const MIN_PASSWORD_LENGTH = 6;
 
@@ -41,7 +44,7 @@ export function SignupScreen({
   onAccountCreated,
   onSignupFailed,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -156,7 +159,7 @@ export function SignupScreen({
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Back to Login */}
+          {/* Back to Login + Horizontal JoDe Brand */}
           <View style={styles.topRow}>
             <Pressable
               accessibilityRole="button"
@@ -175,19 +178,17 @@ export function SignupScreen({
             >
               <BackChevronIcon color={theme.textPrimary} size={18} />
             </Pressable>
+
+            <JoDeHorizontalLogo
+              symbolSize={26}
+              wordmarkSize={22}
+              wordmarkColor={JODE_BRAND_CYAN}
+              gap={7}
+            />
           </View>
 
           {/* Header */}
           <View style={styles.header}>
-            <View
-              style={[styles.logoCircle, { backgroundColor: theme.primary }]}
-            >
-              <IrritateWaveIcon
-                color={theme.textOnPrimary}
-                accentColor={theme.textOnPrimary}
-                size={22}
-              />
-            </View>
             <View style={styles.headerText}>
               <Text style={[styles.title, { color: theme.textPrimary }]}>
                 Create JoDe Account
@@ -518,6 +519,7 @@ const styles = StyleSheet.create({
   topRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
   },
   backBtn: {
     width: 40,
@@ -529,16 +531,6 @@ const styles = StyleSheet.create({
   },
   header: {
     marginTop: 18,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-  },
-  logoCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   headerText: {
     flex: 1,

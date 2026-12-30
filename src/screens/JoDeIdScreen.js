@@ -29,8 +29,11 @@ import {
   normalizeJoDeId,
   validateJoDeIdFormat,
 } from '../utils/joDeIdRules';
-import { IrritateWaveIcon } from '../components/AppIcons';
 import { AtmosphericBackground } from '../components/AtmosphericBackground';
+import {
+  JoDeHorizontalLogo,
+  JODE_BRAND_CYAN,
+} from '../components/JoDeWordmark';
 import { ScreenHeader } from '../components/ScreenHeader';
 
 export function JoDeIdScreen({
@@ -44,7 +47,7 @@ export function JoDeIdScreen({
   onBack,
   onSignOut,
 }) {
-  const theme = THEMES[themeId] || THEMES.ocean;
+  const theme = THEMES[themeId] || THEMES.coastal;
   const { width } = useWindowDimensions();
   const horizontalPad = width < 360 ? SPACING.md : SPACING.lg;
 
@@ -149,20 +152,12 @@ export function JoDeIdScreen({
           />
         ) : (
           <View style={[styles.setupTopBar, { paddingTop: topInset, paddingHorizontal: horizontalPad }]}>
-            <View style={styles.setupBrandRow}>
-              <View
-                style={[styles.logoBadge, { backgroundColor: theme.primary }]}
-              >
-                <IrritateWaveIcon
-                  color={theme.textOnPrimary}
-                  accentColor={theme.textOnPrimary}
-                  size={18}
-                />
-              </View>
-              <Text style={[styles.setupBrand, { color: theme.textPrimary }]}>
-                JoDe
-              </Text>
-            </View>
+            <JoDeHorizontalLogo
+              symbolSize={26}
+              wordmarkSize={22}
+              wordmarkColor={JODE_BRAND_CYAN}
+              gap={8}
+            />
             {onSignOut ? (
               <Pressable
                 accessibilityRole="button"
@@ -440,21 +435,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingBottom: SPACING.sm,
-  },
-  setupBrandRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  logoBadge: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  setupBrand: {
-    ...TYPOGRAPHY.brand,
   },
   signOutLink: {
     minHeight: 36,

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { CONTINUOUS_PATTERNS } from '../constants/hapticsConfig';
 import { RADII, SPACING } from '../constants/themes';
-import { IrritateWaveIcon } from './AppIcons';
+import { JoDeSymbol } from './JoDeWordmark';
 
 function formatElapsed(seconds) {
   const mins = String(Math.floor(seconds / 60)).padStart(2, '0');
@@ -51,13 +51,7 @@ export function IncomingWaveBanner({
       ]}
     >
       <View style={styles.leftRow}>
-        <View style={[styles.iconBadge, { backgroundColor: theme.primarySoft }]}>
-          <IrritateWaveIcon
-            color={theme.primary}
-            accentColor={theme.secondary}
-            size={20}
-          />
-        </View>
+        <JoDeSymbol size={26} />
         <View style={styles.textCol}>
           <Text
             style={[styles.title, { color: theme.textPrimary }]}
@@ -116,13 +110,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-  },
-  iconBadge: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   textCol: {
     flex: 1,
